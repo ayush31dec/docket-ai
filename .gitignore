@@ -3,5 +3,12 @@
 data/
 __pycache__/
 *.pyc
+.python-version
 .DS_Store
 ladder/results.jsonl
+.claude/
+uv.lock
+
+test*
+.venv/
+pyproject.toml
