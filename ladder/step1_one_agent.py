@@ -45,11 +45,9 @@ def read_file(path: str) -> list:
         return [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(open(path, "rb").read()).decode()}}]
     text = "\n".join((p.extract_text() or "") for p in PdfReader(path).pages)
     if len(text.strip()) > 40:
-        print("used text from PDF")
         return [{"type": "text", "text": text}]
     parts = []  # a scan: send every page as a picture
     for page in pdfium.PdfDocument(path):
-        print("used image from PDF")
         buf = io.BytesIO()
         page.render(scale=2).to_pil().convert("L").save(buf, format="PNG")
         parts.append({"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()}})
@@ -62,9 +60,6 @@ def read_invoice(path: str) -> Invoice:
 
 
 if __name__ == "__main__":
-    # for path in sys.argv[1:]:
-    #     started = time.time()
-    #     print(f"{path.split('/')[-1]:24} {read_invoice(path)}   ({time.time() - started:.1f} s)")
-        path = "demo-data/files/0002_bundle_scan.pdf"
+    for path in sys.argv[1:]:
         started = time.time()
         print(f"{path.split('/')[-1]:24} {read_invoice(path)}   ({time.time() - started:.1f} s)")
