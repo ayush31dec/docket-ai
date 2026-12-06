@@ -1,10 +1,10 @@
-"""Load the same 9 demo papers steps 1-4 used (PO-40002, PO-40010) through the real HTTP upload --
-there is no shortcut here, step 5's whole point is that the upload now returns before the work is
-done. Run inside the api container, on the same compose network as the api and worker services:
+"""Upload the 9 demo papers for PO-40002 and PO-40010 through the real HTTP API -- no shortcut.
+The upload returns before any work is done; the workers do the reading. Run inside the api
+container, on the same compose network as the api and worker services:
 
-    docker compose run --rm api python ladder/step6/seed_demo.py
+    make demo      (= docker compose run --rm api python scripts/seed_demo.py)
 
-Then open http://localhost:8012 and watch the batch move from processing to grouped as the workers
+Then open http://localhost:8014 and watch the batch move from processing to grouped as the workers
 pick it up.
 """
 from __future__ import annotations
@@ -30,7 +30,7 @@ def main() -> None:
         batches = httpx.get(f"{API}/batches", timeout=10).json()
         status = next(b["status"] for b in batches if b["id"] == body["batch_id"])
         if status == "grouped":
-            print(f"grouped after the workers finished. Open http://localhost:8012 to see the shipments.")
+            print(f"grouped after the workers finished. Open http://localhost:8014 to see the shipments.")
             return
         time.sleep(1)
     print("Still processing after 60s -- check `docker compose logs worker-reader worker-agent`.")

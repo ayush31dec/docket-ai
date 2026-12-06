@@ -1,6 +1,7 @@
-# Steps 0 to 3 needed only these. Step 4 adds a database, an API and a screen (below) -- the versions
-# are the ones the full system uses. ENABLE_PGVECTOR=0 means the pgvector Python package and Postgres
-# extension are not needed yet: step 4 stores nothing that needs a vector column.
+# Python libraries, pinned to the versions the full system uses. Each stage adds only what it needs.
+# ENABLE_PGVECTOR=0 until stage 6, so the pgvector package and Postgres extension are not needed yet.
+
+# Reading papers and talking to the model
 langchain==1.4.6
 langchain-core==1.6.12
 langchain-google-genai==4.4.2
@@ -11,7 +12,7 @@ pandas==3.0.6
 openpyxl==3.1.5
 pillow==12.3.0
 
-# Step 4: a shared database, an API and a screen.
+# Database, API, screen
 SQLAlchemy==2.1.5
 psycopg[binary,pool]==3.3.6
 psycopg-pool==3.3.3
@@ -20,7 +21,7 @@ uvicorn[standard]==0.54.0
 python-multipart==0.0.32
 pydantic-settings==2.16.1
 
-# Step 5: a queue.
+# Queue
 celery[redis]==5.6.3
 redis==6.4.0
 httpx==0.28.1
