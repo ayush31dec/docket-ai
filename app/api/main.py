@@ -1,29 +1,37 @@
-"""Step 5's API: the upload route now enqueues the work and returns at once. Everything that used
-to happen inside the request in step 4 -- read, split, fill, check, group, match -- now happens in a
-worker, picked up from a queue (tasks.py). The three read-only routes are exactly step 4's.
+"""The HTTP API: upload papers, list batches and shipments, approve or reject a shipment.
 
-Run (from the repository root): docker compose up --build
+The approval rule is the real one, settings.manager_approval_threshold_inr (app/config.py,
+Rs 500,000): above that amount only a finance_manager may approve; below it an ap_executive may.
+Every decision is written to review_actions, the audit trail.
+
+The upload returns at once: reading happens in the workers (app/workers/tasks.py).
+
+Run: make up   (then http://localhost:8014, Swagger at /docs)
 """
 from __future__ import annotations
 
-from fastapi import FastAPI, File, UploadFile
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
 from sqlalchemy import select
 
-from app.db.models import Batch, Document, DocStatus, ShipmentPack
+from app.config import settings
+from app.db.models import Base, Batch, Document, DocStatus, PackStatus, ReviewAction, ShipmentPack
+from app.db.session import engine, session_scope
 from app.ingestion.storage import get_storage, raw_path
+from app.services.pipeline import fingerprint
+from app.ui.page import PAGE
+from app.workers.tasks import enqueue_document
 
-from common import fingerprint
-from db import init_db, session_scope
-from tasks import enqueue_document
-from web import PAGE
+app = FastAPI(title="Docket AI")
 
-app = FastAPI(title="CrossExam -- step 5: a queue")
+ROLES = {"ap_executive": 0, "finance_manager": 1}  # higher may approve anything a lower role may
 
 
 @app.on_event("startup")
 def _startup() -> None:
-    init_db()
+    # Stage 1 just creates the tables. Stage 3 moves this into a one-shot `migrate` service
+    # (python -m app.db.seed), as main does.
+    Base.metadata.create_all(engine)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -59,10 +67,9 @@ async def create_batch(files: list[UploadFile] = File(...), name: str = "") -> d
             db.flush()
             accepted.append(doc.id)
         if not accepted:
-            batch.status = "grouped"  # every file was a repeat: there is nothing to queue
+            batch.status = "grouped"
         db.commit()
         batch_id = batch.id
-    # Queue only AFTER the commit, so a worker that picks a task up can already see the row.
     for doc_id in accepted:
         enqueue_document(doc_id)
     return {"batch_id": batch_id, "accepted": len(accepted), "duplicate_files": duplicates}
@@ -88,6 +95,32 @@ def list_shipments() -> list[dict]:
     with session_scope() as db:
         rows = db.scalars(select(ShipmentPack).order_by(ShipmentPack.created_at.desc())).all()
         return [_shipment_json(p) for p in rows]
+
+
+@app.post("/shipments/{shipment_id}/decide")
+def decide_shipment(shipment_id: str, decision: str, actor: str, role: str) -> dict:
+    """decision: 'approve' or 'reject'. role: 'ap_executive' or 'finance_manager'. Logged in
+    review_actions (app/db/models.py) -- the real audit trail the finished system uses."""
+    if decision not in ("approve", "reject"):
+        raise HTTPException(400, "decision must be 'approve' or 'reject'")
+    if role not in ROLES:
+        raise HTTPException(400, f"role must be one of {sorted(ROLES)}")
+    with session_scope() as db:
+        shipment = db.get(ShipmentPack, shipment_id)
+        if shipment is None:
+            raise HTTPException(404, "no such shipment")
+        if shipment.status != PackStatus.awaiting_approval:
+            raise HTTPException(409, f"shipment is {shipment.status.value}, not awaiting_approval")
+        if (decision == "approve" and shipment.payable_amount
+                and shipment.payable_amount > settings.manager_approval_threshold_inr
+                and ROLES[role] < ROLES["finance_manager"]):
+            raise HTTPException(403, f"{role} may not approve {shipment.payable_amount:,.2f} -- above "
+                                     f"{settings.manager_approval_threshold_inr:,.2f}, this needs a finance_manager.")
+        shipment.status = PackStatus.approved if decision == "approve" else PackStatus.rejected
+        db.add(ReviewAction(pack_id=shipment_id, actor=actor, role=role, action=decision,
+                            detail={"payable_amount": str(shipment.payable_amount)}))
+        status = shipment.status.value
+    return {"shipment_id": shipment_id, "status": status}
 
 
 def _shipment_json(p: ShipmentPack) -> dict:

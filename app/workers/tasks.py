@@ -1,33 +1,34 @@
-"""Step 5's Celery tasks: step 4's read (step 3's a/b/c) runs here, in a worker, instead of inline in
-the request. celery_app.py carries the same queue names, retries and priorities main's real
-app/workers/celery_app.py uses (see that file's own docstring for why this step has its own copy).
+"""Celery tasks: thin wrappers around app/services/pipeline.py.
 
-A bundle scan splits into several papers from one file (step 3b). main's own schema has a rule for
-this: a bundle's Document row becomes the *parent* of one child Document per paper found inside it
-(DocStatus.split is "parent of split children; terminal for the parent itself"), and each child gets
-its own Extraction row. That rule is reused here, not reinvented.
+    POST /batches --> read_one (reader.*, one per uploaded file)
+                         | when the batch's last file is read
+                         v
+                      finalize_batch_task (agent.*, one per batch)
+
+A bundle scan holds several papers in one file. Its Document row becomes the *parent* of one child
+Document per paper found inside it (DocStatus.split), and each child gets its own Extraction row.
+
+Stage 4 splits read_one into main's finer chain (read -> transcribe page -> classify -> extract)
+and finalize_batch into group_batch -> process_pack, so one slow page never holds up a batch.
 """
 from __future__ import annotations
 
 from sqlalchemy import func, select
 
 from app.db.models import Document, DocStatus, Extraction
+from app.db.session import session_scope
 from app.ingestion.storage import get_storage
+from app.services.pipeline import finalize_batch, read_papers
+from app.workers.celery_app import celery_app, queue_for
 
-from celery_app import celery_app, queue_for
-from db import session_scope
-from match import finalize_batch
-from pipeline import read_papers
-
-PROMPT_VERSION = "step5-v1"
+PROMPT_VERSION = "stage1-v1"
 RETRYABLE = (ConnectionError, OSError, TimeoutError)
 
 
 @celery_app.task(bind=True, max_retries=3, autoretry_for=RETRYABLE, retry_backoff=True)
 def read_one(self, document_id: str) -> None:
-    """Read one uploaded file (step 3a/b/c): pick the cheapest reader, split a bundle if it is one,
-    fill and check every paper's form. When every document in the batch has reached a terminal state,
-    queue finalize_batch to group and match the whole batch."""
+    """Read one uploaded file and save one Extraction per paper inside it. When every document in
+    the batch has been read, queue finalize_batch_task on the agent pool."""
     with session_scope() as db:
         doc = db.get(Document, document_id)
         data = get_storage().get(doc.storage_path)
@@ -61,8 +62,7 @@ def read_one(self, document_id: str) -> None:
 
 @celery_app.task(bind=True, max_retries=3)
 def finalize_batch_task(self, batch_id: str) -> None:
-    """Group the batch's papers into shipments (step 3d) and match each one (step 3e) -- a second
-    worker pool (agent.*), possibly on a different machine from the one that read the papers."""
+    """Group the batch into shipments, match each one, let the supervisor explain the flagged ones."""
     finalize_batch(batch_id)
 
 

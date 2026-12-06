@@ -1,20 +1,20 @@
-"""The screen: one page, no build step. It calls the same three routes everyone else here calls
-(POST /batches, GET /batches, GET /batches/{id}/shipments) -- there is no shortcut it takes that a curl
-command could not also take."""
+"""The screen: one page, no build step (stage 8 replaces it with the React app in web/). It calls the same routes everyone else here calls
+(POST /batches, GET /batches, GET /batches/{id}/shipments, POST /shipments/{id}/decide) -- there is
+no shortcut it takes that a curl command could not also take."""
 
 PAGE = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CrossExam -- step 4: the screen</title>
+<title>Docket AI</title>
 <style>
   :root { color-scheme: light; }
   body { margin: 0; background: #f6f1e7; color: #1c2a3a; font: 15px/1.5 -apple-system, Segoe UI, Roboto, sans-serif; }
   header { padding: 20px 28px; background: #0f1b2d; color: #fff; }
   header h1 { margin: 0; font-size: 18px; font-weight: 600; }
   header p { margin: 4px 0 0; font-size: 13px; color: #9fb3c8; }
-  main { max-width: 900px; margin: 0 auto; padding: 24px 28px 60px; }
+  main { max-width: 980px; margin: 0 auto; padding: 24px 28px 60px; }
   section { background: #fff; border: 1px solid #e3dac8; border-radius: 10px; padding: 18px 20px; margin-bottom: 20px; }
   h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .04em; color: #6b5b3e; margin: 0 0 12px; }
   table { width: 100%; border-collapse: collapse; font-size: 14px; }
@@ -23,19 +23,23 @@ PAGE = """<!doctype html>
   .route-auto_approve { color: #1a7a4c; font-weight: 600; }
   .route-investigate, .route-human_review { color: #a3401b; font-weight: 600; }
   button, input[type=submit] {
-    background: #2459a6; color: #fff; border: none; border-radius: 6px; padding: 8px 16px;
-    font-size: 14px; cursor: pointer;
+    background: #2459a6; color: #fff; border: none; border-radius: 6px; padding: 6px 14px;
+    font-size: 13px; cursor: pointer;
   }
+  button.reject { background: #a3401b; }
+  select { font-size: 13px; padding: 4px; border-radius: 6px; border: 1px solid #c9bfa6; }
   input[type=file] { display: block; margin: 10px 0; }
   .muted { color: #7a7265; font-size: 13px; }
   .pill { display: inline-block; background: #eef1f6; border-radius: 10px; padding: 1px 8px; font-size: 12px; }
+  .decide { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 </style>
 </head>
 <body>
 <header>
-  <h1>CrossExam &mdash; step 4: a shared database, an API and a screen</h1>
-  <p>Everything below comes from <code>GET /batches</code> and <code>GET /batches/&lt;id&gt;/shipments</code>. No step is skipped: upload runs
-     read &rarr; split &rarr; fill &rarr; check &rarr; group &rarr; match, exactly as step 3 did it on the command line.</p>
+  <h1>Docket AI &mdash; shipments, agents and approval</h1>
+  <p>A shipment that is not a clean auto_approve now carries a real agent's plain-language finding, and waits
+     for a person. Pick a role below and try to approve PO-40002 (678,300.00) as an AP executive, then as a
+     finance manager.</p>
 </header>
 <main>
   <section>
@@ -53,9 +57,10 @@ PAGE = """<!doctype html>
   <section>
     <h2 id="shipments-title">Shipments</h2>
     <table id="shipments">
-      <thead><tr><th>PO</th><th>Route</th><th>Billed</th><th>Pay</th><th>Debit note</th><th>Finding</th></tr></thead>
+      <thead><tr><th>PO</th><th>Status</th><th>Route</th><th>Pay</th><th>Debit note</th><th>Finding</th><th>Decide as</th></tr></thead>
       <tbody></tbody>
     </table>
+    <p class="muted" id="decide-status"></p>
   </section>
 </main>
 <script>
@@ -81,14 +86,34 @@ async function loadShipments(batchId) {
   body.innerHTML = '';
   for (const p of rows) {
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td>${p.po_number || '(no PO found)'}</td>` +
+    const canDecide = p.status === 'awaiting_approval';
+    const decideHtml = canDecide ? `
+      <div class="decide">
+        <select class="role"><option value="ap_executive">AP executive</option><option value="finance_manager">Finance manager</option></select>
+        <button class="approve" data-id="${p.id}">Approve</button>
+        <button class="reject" data-id="${p.id}">Reject</button>
+      </div>` : '';
+    tr.innerHTML = `<td>${p.po_number || '(no PO found)'}</td><td><span class="pill">${p.status}</span></td>` +
       `<td class="route-${p.route}">${p.route || '-'}</td>` +
-      `<td>${Number(p.invoice_total).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>` +
       `<td>${Number(p.payable_amount).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>` +
       `<td>${Number(p.debit_note_amount).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>` +
-      `<td class="muted">${p.finding}</td>`;
+      `<td class="muted">${p.finding}</td><td>${decideHtml}</td>`;
     body.appendChild(tr);
   }
+  body.querySelectorAll('button.approve, button.reject').forEach(btn => btn.onclick = () => decide(btn, batchId));
+}
+
+async function decide(btn, batchId) {
+  const row = btn.closest('tr');
+  const role = row.querySelector('.role').value;
+  const action = btn.classList.contains('reject') ? 'reject' : 'approve';
+  const status = document.querySelector('#decide-status');
+  const res = await fetch(`/shipments/${btn.dataset.id}/decide?decision=${action}&actor=recording&role=${role}`, { method: 'POST' });
+  const body = await res.json().catch(() => ({}));
+  status.textContent = res.ok
+    ? `${role} ${action}d this shipment -- now ${body.status}.`
+    : `${res.status}: ${body.detail || 'refused'}`;
+  loadShipments(batchId);
 }
 
 document.querySelector('#upload').addEventListener('submit', async (e) => {

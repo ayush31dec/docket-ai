@@ -1,8 +1,14 @@
-"""Step 5's Celery app. The queue names, priorities and resilience settings are the same ones
-main's real app/workers/celery_app.py uses (reader.*/agent.* queues, task_acks_late,
-task_reject_on_worker_lost, worker_prefetch_multiplier=1). Left out on purpose: main's version also
-imports app.observability.* on worker startup (step 7) and eagerly includes app.workers.tasks, which
-imports app.services.pipeline, which imports the agents (step 6). Neither exists yet at step 5.
+"""Celery: bulk orchestration.
+
+Two worker pools consume different queues, so each one scales for its own reason:
+  reader.*  - read an uploaded file: pick a reader, split a bundle, fill and check each paper
+  agent.*   - group a batch into shipments, match them, run the supervisor agent
+
+Each pool listens to urgent, normal and bulk queues in that order. With the Redis broker a worker
+pops from the first non-empty queue in its list, so urgent work is never stuck behind a backlog.
+
+Stage 2 adds the observability hooks main has here (worker_process_init / worker_ready). Stage 3
+adds the beat schedule (reap stale work).
 """
 from __future__ import annotations
 
@@ -14,15 +20,15 @@ PRIORITIES = ("urgent", "normal", "bulk")
 READER_QUEUES = [f"reader.{p}" for p in PRIORITIES]
 AGENT_QUEUES = [f"agent.{p}" for p in PRIORITIES]
 
-celery_app = Celery("crossexam-step5", broker=settings.redis_url, include=["tasks"])
+celery_app = Celery("docket-ai", broker=settings.redis_url, include=["app.workers.tasks"])
 celery_app.conf.update(
     task_ignore_result=True,  # results live in PostgreSQL, not in the broker
     task_acks_late=True,  # a task is removed from the queue only after it finishes...
     task_reject_on_worker_lost=True,  # ...so a killed worker's task is redelivered
     worker_prefetch_multiplier=1,
-    broker_transport_options={"visibility_timeout": 20},  # main uses 3600; see tasks.py
+    broker_transport_options={"visibility_timeout": 3600},
     broker_connection_retry_on_startup=True,
-    task_default_queue="reader.normal",
+    task_default_queue="agent.normal",
     task_serializer="json",
     accept_content=["json"],
     timezone="UTC",
