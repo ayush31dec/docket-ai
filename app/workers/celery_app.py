@@ -7,12 +7,13 @@ Two worker pools consume different queues, so each one scales for its own reason
 Each pool listens to urgent, normal and bulk queues in that order. With the Redis broker a worker
 pops from the first non-empty queue in its list, so urgent work is never stuck behind a backlog.
 
-Stage 2 adds the observability hooks main has here (worker_process_init / worker_ready). Stage 3
-adds the beat schedule (reap stale work).
+Every worker process sets up JSON logging when it starts, and sends task events so Flower
+(http://localhost:5557) can show each task. Stage 3 adds the beat schedule (reap stale work).
 """
 from __future__ import annotations
 
 from celery import Celery
+from celery.signals import worker_process_init, worker_ready
 
 from app.config import settings
 
@@ -32,7 +33,23 @@ celery_app.conf.update(
     task_serializer="json",
     accept_content=["json"],
     timezone="UTC",
+    worker_send_task_events=True,  # Flower builds its task list from these events
+    task_send_sent_event=True,  # ...including "sent", so queued tasks show before a worker takes them
+    worker_redirect_stdouts=False,  # our JSON lines go to stdout as they are, not wrapped as WARNING lines
 )
+
+
+@worker_process_init.connect
+def _init_process(**_):
+    from app.observability.logging import configure_logging
+
+    configure_logging()
+
+
+@worker_ready.connect
+def _ready(**_):
+    # thread/solo pools don't fire worker_process_init
+    _init_process()
 
 
 def queue_for(kind: str, priority: str = "normal") -> str:

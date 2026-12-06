@@ -44,17 +44,6 @@ def get_chat_model(tier_or_name: str = "mid", **kwargs: Any) -> BaseChatModel:
             max_retries=0,  # retries are handled by ModelRetryMiddleware so they are visible
             **kwargs,
         )
-    if provider == "vertex":
-        from langchain_google_genai import ChatGoogleGenerativeAI
-
-        return ChatGoogleGenerativeAI(
-            model=name,
-            vertexai=True,
-            project=settings.gcp_project or None,
-            location=settings.gcp_location,
-            max_retries=0,
-            **kwargs,
-        )
     if provider == "openai":
         from langchain_openai import ChatOpenAI
 
@@ -88,7 +77,7 @@ def embed_text(text: str) -> list[float] | None:
     if settings.llm_provider == "fake" or not settings.enable_pgvector:
         return None
     try:
-        if settings.llm_provider in ("gemini", "vertex"):
+        if settings.llm_provider == "gemini":
             from langchain_google_genai import GoogleGenerativeAIEmbeddings
 
             emb = GoogleGenerativeAIEmbeddings(

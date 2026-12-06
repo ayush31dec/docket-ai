@@ -1,4 +1,4 @@
-"""File storage: local folder for development, Cloud Storage on GCP.
+"""File storage: a local folder (LOCAL_STORAGE_DIR; in Docker, ./data/storage on the host).
 
 Files are content-addressed (`raw/<sha256>/<name>`), so re-uploading identical bytes
 overwrites with identical bytes and never creates a second copy.
@@ -37,31 +37,13 @@ class LocalStorage:
         return (self.root / path).read_bytes()
 
 
-class GCSStorage:
-    def __init__(self, bucket: str):
-        from google.cloud import storage  # imported lazily: not needed locally
-
-        self.bucket = storage.Client().bucket(bucket)
-
-    def put(self, path: str, data: bytes, content_type: str = "application/octet-stream") -> str:
-        blob = self.bucket.blob(path)
-        blob.upload_from_string(data, content_type=content_type)
-        return path
-
-    def get(self, path: str) -> bytes:
-        return self.bucket.blob(path).download_as_bytes()
-
-
 _storage: Storage | None = None
 
 
 def get_storage() -> Storage:
     global _storage
     if _storage is None:
-        if settings.storage_backend == "gcs":
-            _storage = GCSStorage(settings.gcs_bucket)
-        else:
-            _storage = LocalStorage(settings.local_storage_dir)
+        _storage = LocalStorage(settings.local_storage_dir)
     return _storage
 
 
