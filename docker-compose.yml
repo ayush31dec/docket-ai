@@ -1,9 +1,9 @@
-# Docket AI: Postgres, Redis, the API (+ screen) and two worker pools (reader, agent).
+# Docket AI: Postgres, Redis, the API (+ screen), two worker pools (reader, agent) and Flower.
 #   make up      build and start everything
 #   make demo    upload the PO-40002 and PO-40010 papers through the real API
 #   make down    stop;  make reset  stop and delete the database
 #
-# Host ports (5437, 6383, 8014) are chosen so they never clash with the build/step-* stacks.
+# Host ports (5437, 6383, 8014, Flower 5557) are chosen so they never clash with the build/step-* stacks.
 name: docket-ai
 
 x-app: &app
@@ -11,7 +11,7 @@ x-app: &app
   image: docket-ai:lab
   env_file: .env
   environment:
-    DATABASE_URL: postgresql+psycopg://crossexam:crossexam@postgres:5432/crossexam
+    DATABASE_URL: postgresql+psycopg://docket-ai:docket-ai@postgres:5432/docket-ai
     REDIS_URL: redis://redis:6379/0
     ENABLE_PGVECTOR: "0"
     LOCAL_STORAGE_DIR: /app/data/storage
@@ -27,12 +27,12 @@ services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: crossexam
-      POSTGRES_PASSWORD: crossexam
-      POSTGRES_DB: crossexam
+      POSTGRES_USER: docket-ai
+      POSTGRES_PASSWORD: docket-ai
+      POSTGRES_DB: docket-ai
     ports: ["5437:5432"]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U crossexam"]
+      test: ["CMD-SHELL", "pg_isready -U docket-ai -d docket-ai"]
       interval: 3s
       retries: 20
 
@@ -58,3 +58,8 @@ services:
     <<: *app
     command: ["celery", "-A", "app.workers.celery_app", "worker", "-n", "agent@%h",
              "-Q", "agent.urgent,agent.normal,agent.bulk", "--pool", "threads", "-c", "4", "-l", "INFO"]
+
+  flower:  # watch the workers and their tasks: http://localhost:5557 (Broker tab = queue depth)
+    <<: *app
+    command: ["celery", "-A", "app.workers.celery_app", "flower", "--port=5555"]
+    ports: ["5557:5555"]

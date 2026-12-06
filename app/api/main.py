@@ -4,6 +4,9 @@ The approval rule is the real one, settings.manager_approval_threshold_inr (app/
 Rs 500,000): above that amount only a finance_manager may approve; below it an ap_executive may.
 Every decision is written to review_actions, the audit trail.
 
+Every upload and every decision is also written as one JSON log line (app/observability/logging.py).
+/readyz answers only when PostgreSQL and Redis both answer.
+
 The upload returns at once: reading happens in the workers (app/workers/tasks.py).
 
 Run: make up   (then http://localhost:8014, Swagger at /docs)
@@ -12,15 +15,21 @@ from __future__ import annotations
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
-from sqlalchemy import select
+import redis
+from sqlalchemy import select, text
 
 from app.config import settings
 from app.db.models import Base, Batch, Document, DocStatus, PackStatus, ReviewAction, ShipmentPack
 from app.db.session import engine, session_scope
 from app.ingestion.storage import get_storage, raw_path
+from app.observability.logging import configure_logging, get_logger
 from app.services.pipeline import fingerprint
 from app.ui.page import PAGE
 from app.workers.tasks import enqueue_document
+
+configure_logging()
+log = get_logger(__name__)
+_redis = redis.Redis.from_url(settings.redis_url)
 
 app = FastAPI(title="Docket AI")
 
@@ -41,6 +50,15 @@ def screen() -> str:
 
 @app.get("/healthz")
 def healthz() -> dict:
+    return {"ok": True}
+
+
+@app.get("/readyz")
+def readyz() -> dict:
+    """Ready = the database and the queue both answer. A 500 here means one of them is down."""
+    with session_scope() as db:
+        db.execute(text("SELECT 1"))
+    _redis.ping()
     return {"ok": True}
 
 
@@ -72,6 +90,7 @@ async def create_batch(files: list[UploadFile] = File(...), name: str = "") -> d
         batch_id = batch.id
     for doc_id in accepted:
         enqueue_document(doc_id)
+    log.info("batch_uploaded", batch_id=batch_id, accepted=len(accepted), duplicates=len(duplicates))
     return {"batch_id": batch_id, "accepted": len(accepted), "duplicate_files": duplicates}
 
 
@@ -114,12 +133,15 @@ def decide_shipment(shipment_id: str, decision: str, actor: str, role: str) -> d
         if (decision == "approve" and shipment.payable_amount
                 and shipment.payable_amount > settings.manager_approval_threshold_inr
                 and ROLES[role] < ROLES["finance_manager"]):
+            log.warning("shipment_decision_refused", shipment_id=shipment_id, actor=actor, role=role,
+                        decision=decision, payable_amount=str(shipment.payable_amount))
             raise HTTPException(403, f"{role} may not approve {shipment.payable_amount:,.2f} -- above "
                                      f"{settings.manager_approval_threshold_inr:,.2f}, this needs a finance_manager.")
         shipment.status = PackStatus.approved if decision == "approve" else PackStatus.rejected
         db.add(ReviewAction(pack_id=shipment_id, actor=actor, role=role, action=decision,
                             detail={"payable_amount": str(shipment.payable_amount)}))
         status = shipment.status.value
+    log.info("shipment_decided", shipment_id=shipment_id, actor=actor, role=role, decision=decision, status=status)
     return {"shipment_id": shipment_id, "status": status}
 
 

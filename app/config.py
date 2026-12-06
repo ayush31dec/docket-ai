@@ -16,28 +16,24 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     # --- environment -------------------------------------------------------
-    env: Literal["local", "test", "gcp"] = "local"
-    service_name: str = "crossexam"
+    env: Literal["local", "test"] = "local"
+    service_name: str = "docket-ai"
     log_level: str = "INFO"
 
     # --- infrastructure ------------------------------------------------------
-    database_url: str = "postgresql+psycopg://crossexam:crossexam@localhost:5432/crossexam"
+    database_url: str = "postgresql+psycopg://docket-ai:docket-ai@localhost:5432/docket-ai"
     redis_url: str = "redis://localhost:6379/0"
     enable_pgvector: bool = True
     embedding_dim: int = 768
 
-    storage_backend: Literal["local", "gcs"] = "local"
     local_storage_dir: str = "./data/storage"
-    gcs_bucket: str = ""
 
     api_url: str = "http://localhost:8000"  # where the web screen forwards /api
 
     # --- LLM -----------------------------------------------------------------
-    llm_provider: Literal["gemini", "vertex", "openai", "fake"] = "gemini"
+    llm_provider: Literal["gemini", "openai", "fake"] = "gemini"
     google_api_key: str = ""
     openai_api_key: str = ""
-    gcp_project: str = ""
-    gcp_location: str = "us-central1"
 
     # Model tiers. Check https://ai.google.dev/models for current IDs before you rely on them.
     model_small: str = "gemini-3.5-flash-lite"
@@ -74,25 +70,6 @@ class Settings(BaseSettings):
     schema_version: str = "v2"
     claim_lease_seconds: int = 900
     max_pages_per_document: int = 60
-
-    # --- observability ------------------------------------------------------
-    otel_exporter: Literal["none", "console", "otlp", "gcp"] = "none"
-    metrics_exporter: Literal["none", "prometheus", "gcp"] = "prometheus"
-    metrics_port: int = 9100
-
-    # On Cloud Run the password arrives from Secret Manager as its own variable, so the URL
-    # is assembled here instead of storing a password inside DATABASE_URL.
-    db_host: str = ""
-    db_name: str = "crossexam"
-    db_user: str = "crossexam"
-    db_password: str = ""
-
-    def model_post_init(self, __context) -> None:
-        if self.db_host:
-            from urllib.parse import quote
-
-            self.database_url = (f"postgresql+psycopg://{quote(self.db_user)}:{quote(self.db_password)}"
-                                 f"@{self.db_host}:5432/{self.db_name}?sslmode=require")
 
     @property
     def model_prices(self) -> dict[str, tuple[float, float]]:
