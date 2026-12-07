@@ -24,6 +24,7 @@ from app.agents import prompts
 from app.agents.context import AgentContext
 from app.agents.llm import get_chat_model
 from app.config import settings
+from app.workers.ratelimit import acquire
 from app.schemas import (
     EwayBillData,
     InvoiceData,
@@ -48,6 +49,7 @@ def _reader_model():
 # ----------------------------------------------------------------------------- reading
 def transcribe(png: bytes) -> str:
     """One page picture in, its text out. The model's whole job here: copy, do not interpret."""
+    acquire()  # every model call takes a token from the one shared Redis bucket first
     image = "data:image/png;base64," + base64.b64encode(png).decode()
     reply = _reader_model().invoke([SystemMessage(prompts.TRANSCRIBE),
                                     HumanMessage(content=[{"type": "text", "text": "Transcribe this page."},
@@ -58,6 +60,7 @@ def transcribe(png: bytes) -> str:
 
 def fill_form(kind: str, text: str) -> dict:
     """One paper's text in, its typed form out (the schema for `kind`, from app/schemas.py)."""
+    acquire()
     agent = create_agent(_reader_model(), tools=[], system_prompt=prompts.FILL,
                          response_format=ToolStrategy(FORMS[kind]))
     return agent.invoke({"messages": [HumanMessage(content=text)]})["structured_response"].model_dump()
@@ -67,6 +70,7 @@ def fill_form(kind: str, text: str) -> dict:
 def supervise(po_number: str | None, route: str, issue_codes: list[str], finding: str,
               billed, payable, debit_note) -> SupervisorDecision:
     """Explain, in plain words, a shipment the match engine did not auto-approve."""
+    acquire()
     agent = create_agent(get_chat_model("small"), tools=[], system_prompt=prompts.SUPERVISOR,
                          response_format=ToolStrategy(SupervisorDecision), context_schema=AgentContext,
                          name="supervisor")
