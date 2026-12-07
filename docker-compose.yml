@@ -1,4 +1,5 @@
-# Docket AI: Postgres, Redis, the API (+ screen), two worker pools (reader, agent) and Flower.
+# Docket AI: Postgres, Redis, a one-shot migrate job, the API (+ screen), two worker pools (reader,
+# agent), the beat scheduler (runs the reaper every minute) and Flower.
 #   make up      build and start everything
 #   make demo    upload the PO-40002 and PO-40010 papers through the real API
 #   make down    stop;  make reset  stop and delete the database
@@ -16,6 +17,7 @@ x-app: &app
     ENABLE_PGVECTOR: "0"
     LOCAL_STORAGE_DIR: /app/data/storage
     PYTHONPATH: /app
+    CLAIM_LEASE_SECONDS: "180"  # a claim older than this is a dead worker's; the reaper takes the work back
   volumes:
     - .:/app
   working_dir: /app
@@ -44,8 +46,17 @@ services:
       interval: 3s
       retries: 20
 
+  migrate:  # one-shot: create the tables and load the master data (suppliers, POs, goods receipts), then exit
+    <<: *app
+    command: ["python", "-m", "app.db.seed", "demo-data/master.json"]
+    restart: "no"
+
   api:
     <<: *app
+    depends_on: &after_migrate
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
     command: ["uvicorn", "app.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
     ports: ["8014:8000"]
 
@@ -53,11 +64,18 @@ services:
     <<: *app
     command: ["celery", "-A", "app.workers.celery_app", "worker", "-n", "reader@%h",
              "-Q", "reader.urgent,reader.normal,reader.bulk", "--pool", "threads", "-c", "4", "-l", "INFO"]
+    depends_on: *after_migrate
 
   worker-agent:
     <<: *app
     command: ["celery", "-A", "app.workers.celery_app", "worker", "-n", "agent@%h",
              "-Q", "agent.urgent,agent.normal,agent.bulk", "--pool", "threads", "-c", "4", "-l", "INFO"]
+    depends_on: *after_migrate
+
+  beat:  # the clock: queues the reaper every minute. Run exactly ONE (two would double every tick).
+    <<: *app
+    command: ["celery", "-A", "app.workers.celery_app", "beat", "-l", "INFO", "-s", "/tmp/celerybeat-schedule"]
+    depends_on: *after_migrate
 
   flower:  # watch the workers and their tasks: http://localhost:5557 (Broker tab = queue depth)
     <<: *app
