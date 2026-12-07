@@ -19,11 +19,10 @@ import redis
 from sqlalchemy import select, text
 
 from app.config import settings
-from app.db.models import Base, Batch, Document, DocStatus, PackStatus, ReviewAction, ShipmentPack
-from app.db.session import engine, session_scope
-from app.ingestion.storage import get_storage, raw_path
+from app.db.models import Batch, PackStatus, ReviewAction, ShipmentPack
+from app.db.session import session_scope
 from app.observability.logging import configure_logging, get_logger
-from app.services.pipeline import fingerprint
+from app.services.pipeline import ingest_file
 from app.ui.page import PAGE
 from app.workers.tasks import enqueue_document
 
@@ -34,13 +33,6 @@ _redis = redis.Redis.from_url(settings.redis_url)
 app = FastAPI(title="Docket AI")
 
 ROLES = {"ap_executive": 0, "finance_manager": 1}  # higher may approve anything a lower role may
-
-
-@app.on_event("startup")
-def _startup() -> None:
-    # Stage 1 just creates the tables. Stage 3 moves this into a one-shot `migrate` service
-    # (python -m app.db.seed), as main does.
-    Base.metadata.create_all(engine)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -64,7 +56,6 @@ def readyz() -> dict:
 
 @app.post("/batches")
 async def create_batch(files: list[UploadFile] = File(...), name: str = "") -> dict:
-    storage = get_storage()
     uploads = [(f.filename or "upload.bin", await f.read()) for f in files]
     with session_scope() as db:
         batch = Batch(name=name or f"Upload ({len(uploads)} file(s))", status="processing", created_by="recording")
@@ -73,16 +64,10 @@ async def create_batch(files: list[UploadFile] = File(...), name: str = "") -> d
         accepted: list[str] = []
         duplicates: list[str] = []
         for filename, data in uploads:
-            file_hash = fingerprint(data)
-            existing = db.scalars(select(Document).where(Document.file_hash == file_hash)).first()
-            if existing:
+            doc, is_new = ingest_file(db, batch, filename, data)
+            if not is_new:
                 duplicates.append(filename)
                 continue
-            storage.put(raw_path(file_hash, filename), data)
-            doc = Document(batch_id=batch.id, file_hash=file_hash, filename=filename,
-                            storage_path=raw_path(file_hash, filename), status=DocStatus.queued)
-            db.add(doc)
-            db.flush()
             accepted.append(doc.id)
         if not accepted:
             batch.status = "grouped"

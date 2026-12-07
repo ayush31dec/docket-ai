@@ -2,27 +2,32 @@
 
 `main` = step-6 (commit `ff82521`). Each branch below adds **one** feature on top of the previous one,
 until `app/` looks like the full system (kept on branch `reference/full-system`). Cloud (Terraform,
-GKE, CI deploy), Prometheus/Grafana, `eval/` and `datagen/` are left out on purpose.
+GKE, CI deploy), GCP / Cloud Storage / Vertex, OpenTelemetry (maybe at the final stage),
+Prometheus/Grafana, `eval/` and `datagen/` are left out on purpose.
+
+**Naming rule for every stage:** the reference code still says `crossexam`; it is `docket-ai` here
+(service name, Celery app, logger, Postgres user/db, titles, metric names).
 
 ## Status
 
 | Stage | Branch | Built from | Status |
 |---|---|---|---|
 | 1 | `app-layout` | `main` | **done** |
-| 2 | `observability` | `app-layout` | **next** |
-| 3 | `safe-to-rerun` | `observability` | todo |
-| 4 | `reading-agents` | `safe-to-rerun` | todo |
+| 2 | `observability` | `app-layout` | **done** |
+| 3 | `idempotent-reruns` | `main` (after stage 2 merged) | **built, not yet verified** (needs Docker) |
+| 4 | `reading-agents` | `main` (after stage 3 merged) | **next** |
 | 5 | `safety-middleware` | `reading-agents` | todo |
 | 6 | `human-in-the-loop` | `safety-middleware` | todo |
 | 7 | `exports-and-quality` | `human-in-the-loop` | todo |
 | 8 | `react-and-tests` | `exports-and-quality` | todo |
 
 **To resume:** `git switch -c <next branch> <previous branch>`, build the "Next stage" below,
-verify, commit, then mark it done here. Files marked *verbatim* are copied with
-`git show reference/full-system:<path> > <path>`.
+verify, commit, then mark it done here. Files from the full system are copied with
+`git show reference/full-system:<path> > <path>`, then `crossexam` → `docket-ai`, and any
+OpenTelemetry / GCP code is stripped out.
 
 Run any stage: `make up`, `make demo`, open http://localhost:8014 (Swagger at `/docs`).
-Ports: Postgres 5437, Redis 6383, API 8014 (Flower 5557 and web 8081 arrive later).
+Ports: Postgres 5437, Redis 6383, API 8014, Flower 5557 (web 8081 arrives in stage 8).
 
 ---
 
@@ -66,18 +71,72 @@ only tighten a decision, never loosen it."
 
 ---
 
-## Next stage: 2 `observability` ("seeing inside", step-7 without Prometheus/Grafana)
+## Stage 2: `observability`: logs and Flower
 
-- Add *verbatim*: `app/observability/{__init__,logging,metrics,tracing}.py`
-- Add to `requirements.txt`: the OpenTelemetry / json-logging packages those files import (pin from `reference/full-system:requirements.txt`). Also add `flower`.
-- `app/workers/celery_app.py`: main's `worker_process_init` / `worker_ready` hooks (`configure_logging`, `setup_metrics(start_http_server=True)`, `setup_tracing(celery=True)`)
-- `app/workers/tasks.py`: bind `batch_id` / `document_id` into the logs and record metrics (see main's `_observe` / `_progress`)
-- `app/api/main.py`: `/readyz`, `/metrics`, `/queues` (queue depth per priority, using `READER_QUEUES` / `AGENT_QUEUES`)
-- `docker-compose.yml`: a `flower` service on **5557**. Tracing exporter `none`. No Prometheus, no Grafana.
-- Verify: `/metrics` shows counters after `make demo`; `/queues` shows depths; Flower lists the tasks.
+**Scope, on purpose:** structured logs + Flower only. No OpenTelemetry (no metrics, no tracing, no
+`/metrics`); it may come back at the final stage. All GCP code is removed too: it returns only with
+a cloud deploy.
 
-Later stages (3-8) are described in the plan: `safe-to-rerun` (claim + lease, LLMCache table,
-`db/seed.py` + migrate service, `rules/dedupe.py`, `services/packs.py`, `workers/ratelimit.py`, beat
-+ reaper), `reading-agents` (vision, classifier, extractor, finer task chain), `safety-middleware`,
+| File | Change |
+|---|---|
+| `app/observability/logging.py` (new) | from the reference minus `_add_trace` (OTel) and `_gcp_fields` (Cloud Logging). structlog → one JSON line on stdout; `bind()` puts ids on every line until `clear()` |
+| `app/workers/celery_app.py` | `worker_process_init` / `worker_ready` → `configure_logging()`; task events on (for Flower); `worker_redirect_stdouts=False` so JSON lines aren't wrapped as Celery WARNING lines |
+| `app/workers/tasks.py` | `_observe(task, **ids)`: bind ids, log `task_started` / `task_done` (+`seconds`) / `task_failed`. `read_one` also binds `batch_id`, `filename`, logs `papers_found` |
+| `app/api/main.py` | logs `batch_uploaded`, `shipment_decided`, `shipment_decision_refused`; `/readyz` (DB + Redis) |
+| `docker-compose.yml`, `Makefile` | `flower` service on **5557**; `make logs-api` |
+| `config.py`, `agents/llm.py`, `ingestion/storage.py` | removed: `GCSStorage`, `storage_backend`, `gcs_bucket`, Vertex provider, `gcp_*`, Cloud Run DB-URL assembly, `otel_exporter` / `metrics_*` |
+| everywhere | `crossexam` → `docket-ai` (Postgres user/db too: `make reset` once) |
+
+**Verified:** `make reset && make up && make demo` → same results as stage 1 (PO-40002 investigate
+678,300.00 / 21,710.85; PO-40010 auto_approve; 403 then 200). `docker compose logs api worker-reader
+worker-agent | grep <batch_id>` follows the batch from `batch_uploaded` → each `read_one` →
+`finalize_batch` `task_done`. Flower lists `reader@…` and `agent@…` and every task with its state.
+`/readyz` → ok, `/metrics` → 404.
+
+**Talking point:** "Every log line is JSON and carries the batch and document ids, so one grep tells a
+document's whole story across the API and both worker pools. Flower shows the workers live: what is
+running, what failed, what is queued. Metrics and tracing are a later decision, not a default."
+
+---
+
+## Stage 3: `idempotent-reruns`: every step can crash and run again
+
+**Scope:** no new behaviour on the happy path. The same demo gives the same answers, but a duplicate
+upload, a redelivered message or a killed worker no longer duplicates or loses work.
+
+| File | Change |
+|---|---|
+| `app/services/pipeline.py` | `ingest_file` (same bytes = same file), `claim_document` (one atomic UPDATE + lease), `release_document`, `try_finish_batch` (true once per batch), `reap_stale`; `cached()` now reads/writes the `LLMCache` table (the `data/cache` files are gone); `finalize_batch` row-locks the batch so a second run stops; master data comes from the database through `build_snapshot` |
+| `app/services/packs.py` (new), `app/rules/dedupe.py` (new) | from the reference: a pack is loaded from DB tables into the match-engine snapshot; the same invoice sent twice (exact number or same amount within 7 days) is flagged |
+| `app/db/seed.py` (new) | from the reference, without the `datagen` demo generator: loads `demo-data/master.json` into suppliers / products / POs / goods receipts. Safe to run twice |
+| `app/workers/ratelimit.py` (new) | Redis token bucket shared by all workers; `transcribe`, `fill_form`, `supervise` each `acquire()` a token first |
+| `app/workers/tasks.py` | `read_one` claims its file first (lost claim = no-op); a failure gives the claim back (failed after 3 attempts); new `reap_stale` task |
+| `app/workers/celery_app.py` | `beat_schedule`: `reap_stale` every 60 s |
+| `app/api/main.py` | upload goes through `ingest_file`; the `create_all` on startup is replaced by the `migrate` service |
+| `docker-compose.yml` | `migrate` (one-shot: tables + master data) and `beat` (exactly one) services; everything waits for `migrate`; `CLAIM_LEASE_SECONDS=180` |
+| `app/db/session.py` | `init_db` skips the LangGraph checkpointer tables until stage 6 installs LangGraph |
+
+**Verify (Docker):** `make reset && make up && make demo` gives the same results as stage 2, and
+nothing is read from `demo-data/master.json` any more. Upload the same files again: `duplicate_files`
+lists them and no work is queued. `make demo-all`, then `make kill-reader`: the killed worker's file
+is back on the queue after the lease (~3 min) and the batch still reaches `grouped`.
+
+**Known limit:** the reaper does not restart a batch stuck in `grouping` (the grouping worker died).
+The broker redelivers that task after `visibility_timeout` (1 h) and the row lock makes it safe.
+
+**Talking point:** "Every step can crash and rerun: claim with a lease, a hash cache in the database,
+upserts, and a reaper on a clock."
+
+---
+
+## Next stage: 4 `reading-agents`
+
+See the plan for the file list. Remember: `crossexam` → `docket-ai`, no OTel imports (drop any
+`metrics.*` calls the reference has), no GCP. Branch workflow: fetch, create the branch on the remote
+from `origin/main`, leave changes uncommitted for diff review.
+
+Later stages (4-8) are described in the plan: `reading-agents` (vision, classifier, extractor, finer
+task chain), `safety-middleware`,
 `human-in-the-loop` (tools, exception agent, `/packs/*/decisions`, pgvector), `exports-and-quality`,
-`react-and-tests` (`web/`, `app/ui/server.py` without the GCP token code, `tests/`).
+`react-and-tests` (`web/`, `app/ui/server.py` without the GCP token code, `tests/`). In every one,
+leave out the reference's `metrics.*` / tracing calls.

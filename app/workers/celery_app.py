@@ -8,7 +8,8 @@ Each pool listens to urgent, normal and bulk queues in that order. With the Redi
 pops from the first non-empty queue in its list, so urgent work is never stuck behind a backlog.
 
 Every worker process sets up JSON logging when it starts, and sends task events so Flower
-(http://localhost:5557) can show each task. Stage 3 adds the beat schedule (reap stale work).
+(http://localhost:5557) can show each task. Celery beat (its own
+service) queues the reaper every minute: it puts back work whose worker died.
 """
 from __future__ import annotations
 
@@ -35,6 +36,10 @@ celery_app.conf.update(
     timezone="UTC",
     worker_send_task_events=True,  # Flower builds its task list from these events
     task_send_sent_event=True,  # ...including "sent", so queued tasks show before a worker takes them
+    beat_schedule={
+        "reap-stale-work": {"task": "app.workers.tasks.reap_stale", "schedule": 60.0,
+                            "options": {"queue": "agent.urgent"}},
+    },
     worker_redirect_stdouts=False,  # our JSON lines go to stdout as they are, not wrapped as WARNING lines
 )
 
