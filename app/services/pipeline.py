@@ -1,13 +1,17 @@
 """The pipeline's steps as plain functions. Celery tasks (app/workers/tasks.py) are thin wrappers
-around these, so the whole flow reads top to bottom in one file:
+around these, so the whole flow reads top to bottom in one file (and every step can be tested
+without a broker):
 
-    read_papers      one uploaded file -> every paper inside it, its kind, its form, its issues
-    finalize_batch   all papers of a batch -> shipments (group) -> match -> supervisor -> saved
+    read_step        detect the format, get each page's text (free text layer; scans need vision)
+    transcribe_step  one scanned page -> its text (vision model), one task per page
+    classify_step    all pages of a file -> where each paper starts and ends (classifier agent)
+    extract_step     one paper's text -> its form (extractor agent), checked by code, escalated once
+    group_step       all papers of a batch -> shipments (plain code)
+    process_pack_step  one shipment -> match engine -> supervisor explains if not auto_approve
 
-The model is called in exactly three places, all in app/agents/agents.py: transcribe a scanned
-page, fill one paper's form, and explain a flagged shipment. Everything else -- which reader to
-use, where one paper ends and the next begins, whether a form is valid, which papers belong
-together, what to pay -- is plain code.
+The model is called in four places, all in app/agents (vision, classify, extract, supervise).
+Everything else -- which reader to use, whether a form is valid, which papers belong together,
+what to pay -- is plain code.
 
 Every step is safe to run twice (stage 3):
   1. files are deduplicated by content hash on intake (ingest_file),
@@ -25,17 +29,20 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.agents.agents import FORMS, fill_form, supervise, transcribe
+from app.agents.agents import classify, extract, supervise
+from app.agents.context import AgentContext
+from app.agents.vision import transcribe_page
 from app.config import settings
 from app.db.models import (TERMINAL_DOC_STATES, Batch, DocStatus, Document, Extraction, LLMCache, PackDocument,
                            PackStatus, ShipmentPack)
 from app.db.session import session_scope
 from app.ingestion.readers import read_document, render_page_png
 from app.ingestion.storage import get_storage, raw_path
-from app.observability.logging import get_logger
+from app.observability.logging import bind, get_logger
 from app.rules.match_engine import run_match
 from app.rules.normalize import norm_po
 from app.rules.validation import validate
+from app.schemas import DocType
 from app.services.grouping import group_documents
 from app.services.packs import build_snapshot
 
@@ -104,7 +111,7 @@ def claim_document(doc_id: str, from_states: set[DocStatus], to_state: DocStatus
             .where(Document.id == doc_id,
                    or_(Document.status.in_(from_states),
                        and_(Document.status == to_state, Document.claimed_at < stale)))
-            .values(status=to_state, claimed_at=now(), attempts=Document.attempts + 1)
+            .values(status=to_state, claimed_at=now())
             .returning(Document.id)
         ).first()
         return won is not None
@@ -113,15 +120,44 @@ def claim_document(doc_id: str, from_states: set[DocStatus], to_state: DocStatus
 MAX_ATTEMPTS = 3
 
 
-def release_document(doc_id: str, error: str) -> None:
-    """A read failed: give the claim back so a retry can take it, or mark the file failed after
-    MAX_ATTEMPTS so the batch is not held up forever."""
+def release_document(doc_id: str, error: str, back_to: DocStatus = DocStatus.queued) -> None:
+    """A step failed: count the failure and give the claim back (to the state before the step) so a
+    retry can take it, or mark the file failed after MAX_ATTEMPTS failures so the batch is not held up
+    forever. Only failures count: a claim is not an attempt, because one file is claimed once per step
+    (read, classify, extract) even when nothing goes wrong."""
     with session_scope() as db:
         doc = db.get(Document, doc_id)
+        doc.attempts += 1
         if doc.attempts >= MAX_ATTEMPTS:
             doc.status, doc.error = DocStatus.failed, error[:2000]
         else:
-            doc.status, doc.claimed_at = DocStatus.queued, None
+            doc.status, doc.claimed_at = back_to, None
+
+
+def fail_document(doc_id: str, error: str) -> None:
+    with session_scope() as db:
+        doc = db.get(Document, doc_id)
+        doc.status, doc.error = DocStatus.failed, error[:2000]
+
+
+def ctx_for_document(doc: Document, agent: str) -> AgentContext:
+    return AgentContext(agent=agent, batch_id=doc.batch_id, document_id=doc.id)
+
+
+def priority_of_doc(doc_id: str) -> str:
+    with session_scope() as db:
+        return db.get(Batch, db.get(Document, doc_id).batch_id).priority.value
+
+
+def priority_of_pack(pack_id: str) -> str:
+    with session_scope() as db:
+        return db.get(ShipmentPack, pack_id).priority.value
+
+
+def batch_of(doc_id: str) -> str | None:
+    with session_scope() as db:
+        doc = db.get(Document, doc_id)
+        return doc.batch_id if doc else None
 
 
 def try_finish_batch(batch_id: str) -> bool:
@@ -136,67 +172,192 @@ def try_finish_batch(batch_id: str) -> bool:
         return won is not None
 
 
-# ============================================================================ read
-# The title a page starts with decides what kind of paper starts there (checked in this order).
-TITLES = [("quality_certificate", ["CERTIFICATE OF ANALYSIS"]), ("eway_bill", ["E-WAY BILL", "EWAY BILL"]),
-          ("packing_list", ["PACKING LIST"]), ("lorry_receipt", ["LORRY RECEIPT", "CONSIGNMENT NOTE"]),
-          ("invoice", ["TAX INVOICE", "INVOICE"])]
+# ============================================================================ step 1: read
+def content_id(doc: Document) -> str:
+    """What identifies this document's content in the cache: its file hash, or (for a paper cut out
+    of a bundle, which has no hash of its own) its parent and first page."""
+    return doc.file_hash or f"{doc.parent_id}:{doc.page_start}"
 
 
-def page_texts(filename: str, data: bytes) -> list[str]:
-    """The text of every page. Pages with a text layer are free; only scans go to the model."""
-    result = read_document(filename, data)
-    texts = list(result.page_texts)
-    for i in result.pages_needing_vision:
-        texts[i], _ = cached("vision", f"{fingerprint(data)}-p{i}",
-                             lambda i=i: transcribe(render_page_png(filename, data, i)))
-    return texts
+def read_step(doc_id: str) -> dict:
+    """Claim the file, detect its format and get the text of every page.
+    Returns {"next": "skip"} (lost the claim), {"next": "vision", "pages": [...]} (scans: one task per
+    page), {"next": "classify"} (text is ready) or {"next": "done"} (government JSON: no model at all)."""
+    if not claim_document(doc_id, {DocStatus.queued}, DocStatus.reading):
+        return {"next": "skip"}
+    with session_scope() as db:
+        doc = db.get(Document, doc_id)
+        data = get_storage().get(doc.storage_path)
+        bind(batch_id=doc.batch_id, filename=doc.filename)
+        result = read_document(doc.filename, data, settings.max_pages_per_document)
+        doc.source_format = result.fmt
+        if result.structured is not None:  # government JSON: copied by code, certain
+            kind, form = result.structured["doc_type"], result.structured["data"]
+            doc.doc_type, doc.page_texts = kind, []
+            _save_extraction(db, doc, kind, form, 1.0, model="none:gov-json", escalated=False,
+                             issues=validate(kind, form))
+            doc.status = DocStatus.extracted
+            return {"next": "done"}
+        doc.page_texts = result.page_texts
+        if result.pages_needing_vision:
+            return {"next": "vision", "pages": result.pages_needing_vision}
+        doc.status = DocStatus.read
+        return {"next": "classify"}
 
 
-def title_kind(text: str) -> str | None:
-    """The kind of paper this page starts, or None if it continues the page before it."""
-    head = [line.strip().upper() for line in text.splitlines() if line.strip()][:8]
-    for kind, words in TITLES:
-        for line in head:
-            if any((line == w or line.startswith("TAX INVOICE")) if kind == "invoice" else (w in line) for w in words):
-                return kind
-    return None
+def transcribe_step(doc_id: str, page_index: int) -> None:
+    """Read one scanned page with the vision model and put its text in the document's page list."""
+    with session_scope() as db:
+        doc = db.get(Document, doc_id)
+        data = get_storage().get(doc.storage_path)
+        file_hash, filename, ctx = content_id(doc), doc.filename, ctx_for_document(doc, "vision")
+    text = transcribe_page(render_page_png(filename, data, page_index), file_hash=file_hash,
+                           page_index=page_index, ctx=ctx)
+    with session_scope() as db:
+        # Row lock: the page tasks of one file run at the same time and must not overwrite each other.
+        doc = db.scalars(select(Document).where(Document.id == doc_id).with_for_update()).one()
+        pages = list(doc.page_texts or [])
+        pages[page_index] = text
+        doc.page_texts = pages
 
 
-def split_papers(pages: list[str]) -> list[dict]:
-    """Walk the pages in order. A title starts a paper; no title continues the one before."""
-    papers = []
-    for number, text in enumerate(pages, start=1):
-        kind = title_kind(text)
-        if kind or not papers:
-            papers.append({"kind": kind or "other", "start": number, "end": number})
-        else:
-            papers[-1]["end"] = number
-    return papers
+def mark_read(doc_id: str) -> None:
+    """All pages are transcribed: the file is ready for the classifier."""
+    with session_scope() as db:
+        db.execute(update(Document).where(Document.id == doc_id, Document.status == DocStatus.reading)
+                   .values(status=DocStatus.read, claimed_at=None))
 
 
-def read_papers(filename: str, data: bytes) -> list[dict]:
-    """Every paper inside one uploaded file: its kind, its filled-in form, and what the checks found."""
-    result = read_document(filename, data)
-    if result.structured:  # government JSON: copied by code, certain
-        kind, form = result.structured["doc_type"], result.structured["data"]
-        return [{"kind": kind, "form": form, "issues": validate(kind, form), "by": "code"}]
-    pages = page_texts(filename, data)
-    papers = []
-    for paper in split_papers(pages):
-        kind = paper["kind"]
-        if kind not in FORMS:
-            continue
-        text = "\n\n".join(pages[paper["start"] - 1: paper["end"]])
-        form, saved = cached("forms", f"{fingerprint(data)}-{paper['start']}-{kind}", lambda: fill_form(kind, text))
-        papers.append({"kind": kind, "form": form, "issues": validate(kind, form), "by": "saved" if saved else "model"})
-    return papers
+# ============================================================================ step 2: classify and split
+def classify_step(doc_id: str) -> list[str]:
+    """Ask the classifier where each paper in the file starts and ends. One paper: the file itself is
+    ready to extract. Several: one child Document per paper, and the file becomes their parent.
+    Returns the ids ready for extraction."""
+    if not claim_document(doc_id, {DocStatus.read}, DocStatus.classifying):
+        return []
+    with session_scope() as db:
+        doc = db.get(Document, doc_id)
+        pages, filename, cid = list(doc.page_texts or []), doc.filename, content_id(doc)
+        ctx = ctx_for_document(doc, "classifier")
+        bind(batch_id=doc.batch_id, filename=filename)
+
+    pages_hash = hashlib.sha256("\n".join(pages).encode()).hexdigest()[:16]
+    segments, saved = cached("classify", f"{cid}|{pages_hash}",
+                             lambda: [seg.model_dump(mode="json") for seg in classify(pages, filename, ctx).segments])
+    log.info("classified", segments=[(s["doc_type"], s["start_page"], s["end_page"]) for s in segments],
+             from_cache=saved)
+
+    other = DocType.other.value
+    with session_scope() as db:
+        doc = db.get(Document, doc_id)
+        if len(segments) == 1:
+            doc.doc_type = segments[0]["doc_type"]
+            if doc.doc_type == other:
+                doc.status = DocStatus.extracted  # nothing to extract (cover letter etc.)
+                return []
+            doc.status, doc.claimed_at = DocStatus.ready, None
+            return [doc.id]
+        children = []
+        for seg in segments:
+            if seg["doc_type"] == other:
+                continue
+            child_id = _child_id(doc.id, seg["start_page"])
+            if db.get(Document, child_id) is None:  # deterministic ids: running twice never duplicates a paper
+                db.add(Document(id=child_id, batch_id=doc.batch_id, parent_id=doc.id,
+                                filename=f"{doc.filename} [p{seg['start_page']}-{seg['end_page']}]",
+                                storage_path=doc.storage_path, source_format=doc.source_format,
+                                page_start=seg["start_page"], page_end=seg["end_page"],
+                                page_texts=pages[seg["start_page"] - 1: seg["end_page"]],
+                                doc_type=seg["doc_type"], status=DocStatus.ready))
+            children.append(child_id)
+        doc.status = DocStatus.split  # parent of the papers cut out of it; terminal for itself
+        return children
 
 
-# ============================================================================ group
-def group(papers: list[dict]) -> list[list[dict]]:
-    """Papers that share a strong key (PO number, invoice number, batch, ...) belong to one shipment."""
-    return group_documents(papers)
+def _child_id(parent_id: str, start_page: int) -> str:
+    h = hashlib.sha256(f"{parent_id}:{start_page}".encode()).hexdigest()[:32]
+    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+
+
+# ============================================================================ step 3: extract and check
+def extract_step(doc_id: str) -> None:
+    """Fill the paper's form with the small model, check it with code, and if the checks fail read it
+    once more with the strong model, telling it what failed. Keeps the better of the two readings."""
+    if not claim_document(doc_id, {DocStatus.ready}, DocStatus.extracting):
+        return
+    with session_scope() as db:
+        doc = db.get(Document, doc_id)
+        if db.scalars(select(Extraction).where(Extraction.document_id == doc_id,
+                                               Extraction.prompt_version == settings.prompt_version)).first():
+            doc.status = DocStatus.extracted  # an earlier attempt already saved it
+            return
+        kind, filename, cid = doc.doc_type, doc.filename, content_id(doc)
+        text = "\n\n".join(f"=== PAGE {i + 1} ===\n{t}" for i, t in enumerate(doc.page_texts or []))
+        ctx = ctx_for_document(doc, f"extractor_{kind}")
+        bind(batch_id=doc.batch_id, filename=filename)
+
+    def read(tier: str, feedback: list[str] | None = None) -> dict:
+        data, confidence, model = extract(kind, text, filename, ctx, tier=tier, feedback=feedback)
+        return {"data": data, "confidence": confidence, "model": model}
+
+    best, _ = cached("extract", f"{cid}|{kind}|small", lambda: read("small"))
+    issues, escalated = validate(kind, best["data"]), False
+    if issues:
+        second, _ = cached("extract", f"{cid}|{kind}|strong", lambda: read("strong", issues))
+        second_issues, escalated = validate(kind, second["data"]), True
+        if len(second_issues) <= len(issues):
+            best, issues = second, second_issues
+    confidence = best["confidence"]
+    if issues:  # still failing: keep the reading, but make sure the match engine sends it to a person
+        confidence = min(confidence, settings.confidence_threshold - 0.01)
+    log.info("extracted", doc_type=kind, escalated=escalated, issues=issues, confidence=round(confidence, 2))
+
+    with session_scope() as db:
+        doc = db.get(Document, doc_id)
+        _save_extraction(db, doc, kind, best["data"], confidence, best["model"], escalated, issues)
+        doc.status = DocStatus.extracted
+
+
+def _save_extraction(db: Session, doc: Document, kind: str, data: dict, confidence: float, model: str,
+                     escalated: bool, issues: list[str]) -> None:
+    """One Extraction per (document, prompt version): saving twice overwrites, never duplicates."""
+    row = db.scalars(select(Extraction).where(Extraction.document_id == doc.id,
+                                              Extraction.prompt_version == settings.prompt_version)).first()
+    row = row or Extraction(document_id=doc.id, prompt_version=settings.prompt_version)
+    row.doc_type, row.data, row.confidence, row.model = kind, data, confidence, model
+    row.escalated, row.validation_issues = escalated, issues
+    db.add(row)
+
+
+# ============================================================================ step 4: group
+def group_step(batch_id: str) -> list[str]:
+    """Group the batch's papers into shipments by the identifiers they share (plain code). Returns the
+    new shipments' ids, each to be matched by process_pack_step.
+
+    Safe to run twice: the batch row is locked for the whole job, and a second run that waits on the
+    lock finds the batch already 'grouped' and stops."""
+    with session_scope() as db:
+        batch = db.scalars(select(Batch).where(Batch.id == batch_id).with_for_update()).one()
+        if batch.status == "grouped":
+            log.info("batch_already_grouped")
+            return []
+        papers: list[dict] = []
+        for doc in db.scalars(select(Document).where(Document.batch_id == batch_id)).all():
+            for ex in db.scalars(select(Extraction).where(Extraction.document_id == doc.id)).all():
+                papers.append({"kind": ex.doc_type, "form": ex.data, "filename": doc.filename,
+                               "document_id": doc.id, "confidence": ex.confidence})
+        pack_ids = []
+        for members in group_documents(papers):
+            invoice = next((m["form"] for m in members if m["kind"] == "invoice"), {})
+            pack = ShipmentPack(batch_id=batch_id, po_number=norm_po(invoice.get("po_number", "")) or None,
+                                priority=batch.priority, status=PackStatus.open)
+            db.add(pack)
+            db.flush()
+            for document_id in dict.fromkeys(m["document_id"] for m in members):
+                db.add(PackDocument(pack_id=pack.id, document_id=document_id, linked_by="key"))
+            pack_ids.append(pack.id)
+        batch.status, batch.grouped_at = "grouped", now()
+        return pack_ids
 
 
 # ============================================================================ match
@@ -212,53 +373,35 @@ def stricter_route(code_route: str, agent_route: str) -> str:
     return agent_route if STRICTER.get(agent_route, 0) > STRICTER.get(code_route, 0) else code_route
 
 
-def finalize_batch(batch_id: str) -> None:
-    """Group the batch's papers into shipments, match each one, ask the supervisor agent to explain
-    any shipment that is not a clean auto_approve, and save it to wait for a person.
+def process_pack_step(pack_id: str) -> str:
+    """Match one shipment, ask the supervisor agent to explain it if it is not a clean auto_approve, and
+    save it to wait for a person. Returns the route.
 
-    Safe to run twice: the batch row is locked for the whole job, and a second run that waits on the
-    lock finds the batch already 'grouped' and stops."""
+    Safe to run twice: the shipment row is locked for the whole job, and a second run that waits on
+    the lock finds the shipment no longer 'open' and stops."""
     with session_scope() as db:
-        batch = db.scalars(select(Batch).where(Batch.id == batch_id).with_for_update()).one()
-        if batch.status == "grouped":
-            log.info("batch_already_grouped")
-            return
-        docs = db.scalars(select(Document).where(Document.batch_id == batch_id)).all()
-        papers: list[dict] = []
-        for doc in docs:
-            for ex in db.scalars(select(Extraction).where(Extraction.document_id == doc.id)).all():
-                papers.append({"kind": ex.doc_type, "form": ex.data, "filename": doc.filename, "document_id": doc.id})
+        shipment = db.scalars(select(ShipmentPack).where(ShipmentPack.id == pack_id).with_for_update()).one()
+        if shipment.status != PackStatus.open:
+            log.info("pack_already_processed")
+            return "skip"
+        result = run_match(build_snapshot(db, shipment))
+        code_finding = "; ".join(i.message for i in result.issues) or "No issue found."
+        route, finding = result.route, code_finding
+        if result.route != "auto_approve":
+            decision = supervise(shipment.po_number, result.route, result.issue_codes, code_finding,
+                                 result.invoice_total, result.payable_amount, result.debit_note_amount)
+            route = stricter_route(result.route, decision.route)
+            finding = f"{code_finding} Agent: {decision.summary} (confidence {decision.confidence:.2f})"
 
-        for members in group(papers):
-            invoice = next((m["form"] for m in members if m["kind"] == "invoice"), {})
-            po_number = norm_po(invoice.get("po_number", "")) or None
-            shipment = ShipmentPack(batch_id=batch_id, po_number=po_number, status=PackStatus.open)
-            db.add(shipment)
-            db.flush()
-            for document_id in dict.fromkeys(m["document_id"] for m in members):
-                db.add(PackDocument(pack_id=shipment.id, document_id=document_id, linked_by="key"))
-            db.flush()
-
-            result = run_match(build_snapshot(db, shipment))
-            code_finding = "; ".join(i.message for i in result.issues) or "No issue found."
-            route, finding = result.route, code_finding
-            if result.route != "auto_approve":
-                decision = supervise(po_number, result.route, result.issue_codes, code_finding,
-                                     result.invoice_total, result.payable_amount, result.debit_note_amount)
-                route = stricter_route(result.route, decision.route)
-                finding = f"{code_finding} Agent: {decision.summary} (confidence {decision.confidence:.2f})"
-
-            shipment.status = PackStatus.auto_approved if route == "auto_approve" else PackStatus.awaiting_approval
-            shipment.route = route
-            shipment.match_result = {"issues": [{"code": i.code, "message": i.message} for i in result.issues],
-                                     "debit_note_amount": str(result.debit_note_amount)}
-            shipment.issue_codes = result.issue_codes
-            shipment.invoice_total = result.invoice_total
-            shipment.payable_amount = result.payable_amount
-            shipment.finding = finding
-
-        batch.status = "grouped"
-        batch.grouped_at = now()
+        shipment.status = PackStatus.auto_approved if route == "auto_approve" else PackStatus.awaiting_approval
+        shipment.route = route
+        shipment.match_result = {"issues": [{"code": i.code, "message": i.message} for i in result.issues],
+                                 "debit_note_amount": str(result.debit_note_amount)}
+        shipment.issue_codes = result.issue_codes
+        shipment.invoice_total = result.invoice_total
+        shipment.payable_amount = result.payable_amount
+        shipment.finding = finding
+        return route
 
 
 # ============================================================================ housekeeping
@@ -266,20 +409,33 @@ def reap_stale() -> dict[str, list[str]]:
     """Find work that has gone quiet for longer than the lease and put it back. Returns what the
     reaper task must queue again:
 
-      read    files whose reader died mid-read (claim expired), or whose queue message was lost
-      finish  batches whose files are all read but nobody queued the grouping step
+      read      files whose reader died mid-read (claim expired), or whose queue message was lost
+      classify  files whose pages are read but whose classifier died or was never queued
+      extract   papers that are ready but whose extractor died or was never queued
+      process   shipments still 'open' (their worker died or the message was lost)
+      finish    batches whose files are all done but nobody queued the grouping step
 
     Re-running is safe: claim_document lets only one worker take each file, and cached model answers
     make a second read free."""
     stale = now() - timedelta(seconds=settings.claim_lease_seconds)
+    out: dict[str, list[str]] = {"read": [], "classify": [], "extract": [], "process": [], "finish": []}
+    # (state a worker died in) -> (state to give back, what to queue), then (waiting state, what to queue)
+    died_in = {DocStatus.reading: (DocStatus.queued, "read"), DocStatus.classifying: (DocStatus.read, "classify"),
+               DocStatus.extracting: (DocStatus.ready, "extract")}
+    waiting = {DocStatus.queued: "read", DocStatus.read: "classify", DocStatus.ready: "extract"}
     with session_scope() as db:
-        abandoned = list(db.scalars(select(Document.id).where(
-            Document.status == DocStatus.reading, Document.claimed_at < stale)).all())
-        if abandoned:
-            db.execute(update(Document).where(Document.id.in_(abandoned))
-                       .values(status=DocStatus.queued, claimed_at=None))
-        lost = list(db.scalars(select(Document.id).where(
-            Document.status == DocStatus.queued, Document.updated_at < stale)).all())
-        finish = list(db.scalars(select(Batch.id).where(
+        for status, (back_to, stage) in died_in.items():
+            ids = list(db.scalars(select(Document.id).where(Document.status == status,
+                                                            Document.claimed_at < stale)).all())
+            if ids:  # a worker died holding these: that counts as a failed attempt
+                db.execute(update(Document).where(Document.id.in_(ids))
+                           .values(status=back_to, claimed_at=None, attempts=Document.attempts + 1))
+            out[stage] += ids
+        for status, stage in waiting.items():
+            lost = db.scalars(select(Document.id).where(Document.status == status, Document.updated_at < stale)).all()
+            out[stage] += [i for i in lost if i not in out[stage]]
+        out["process"] = list(db.scalars(select(ShipmentPack.id).where(
+            ShipmentPack.status == PackStatus.open, ShipmentPack.updated_at < stale)).all())
+        out["finish"] = list(db.scalars(select(Batch.id).where(
             Batch.status == "processing", Batch.created_at < stale)).all())
-    return {"read": abandoned + [i for i in lost if i not in abandoned], "finish": finish}
+    return out

@@ -14,9 +14,9 @@ Prometheus/Grafana, `eval/` and `datagen/` are left out on purpose.
 |---|---|---|---|
 | 1 | `app-layout` | `main` | **done** |
 | 2 | `observability` | `app-layout` | **done** |
-| 3 | `idempotent-reruns` | `main` (after stage 2 merged) | **built, not yet verified** (needs Docker) |
-| 4 | `reading-agents` | `main` (after stage 3 merged) | **next** |
-| 5 | `safety-middleware` | `reading-agents` | todo |
+| 3 | `idempotent-reruns` | `main` (after stage 2 merged) | **done** |
+| 4 | `agents` | `main` (after stage 3 merged) | **built, not yet verified** (needs Docker) |
+| 5 | `safety-middleware` | `agents` | todo |
 | 6 | `human-in-the-loop` | `safety-middleware` | todo |
 | 7 | `exports-and-quality` | `human-in-the-loop` | todo |
 | 8 | `react-and-tests` | `exports-and-quality` | todo |
@@ -129,14 +129,46 @@ upserts, and a reaper on a clock."
 
 ---
 
-## Next stage: 4 `reading-agents`
+## Stage 4: `agents`: a classifier, an extractor and a vision step replace "fill the form"
 
-See the plan for the file list. Remember: `crossexam` → `docket-ai`, no OTel imports (drop any
-`metrics.*` calls the reference has), no GCP. Branch workflow: fetch, create the branch on the remote
-from `origin/main`, leave changes uncommitted for diff review.
+**Scope:** same demo, same answers; the one `read_one` task becomes a chain of small tasks, and "fill
+the form" becomes two agents. No middleware yet (stage 5), no reconciler / exception agent (stage 6),
+no metrics / OTel.
 
-Later stages (4-8) are described in the plan: `reading-agents` (vision, classifier, extractor, finer
-task chain), `safety-middleware`,
+```
+read_document ─► (scans) transcribe_page ×N ─► classify_document ─► extract_document ×M
+                 (text / gov JSON skip ahead)    splits a bundle        small model, strong model once if the checks fail
+last paper done ─► group_batch ─► process_pack ×K   (match engine + supervisor, as in stage 1)
+```
+
+| File | Change |
+|---|---|
+| `app/agents/vision.py` (new) | `transcribe_page`: one page → text, cached in `LLMCache`, rate-limited |
+| `app/agents/agents.py` | `classify` (+ `_repair_segments`: code makes every page belong to exactly one segment) and `extract` replace `transcribe` / `fill_form`; `supervise` unchanged |
+| `app/agents/tools/read_tools.py` (new) | the six read-only tools the two agents may call: `page_text`, `page_image`, `doc_type_catalog`, `hsn_lookup`, `gstin_check`, `unit_convert` |
+| `app/agents/prompts.py` | `CLASSIFIER`, `EXTRACTOR`, `COMMON_RULES` added; `FILL` removed |
+| `app/agents/llm.py` | client keeps 2 retries (`max_retries`) until stage 5 moves them into middleware |
+| `app/services/pipeline.py` | `read_step`, `transcribe_step`, `classify_step`, `extract_step`, `group_step`, `process_pack_step`; `reap_stale` covers the new states |
+| `app/workers/tasks.py` | `read_document`, `transcribe_page`, `classify_document`, `extract_document`, `group_batch`, `process_pack` |
+
+**Verify (Docker):** `make reset && make up && make demo` gives the same results as stage 3. A
+bundle scan is split into children by the classifier. `docker compose logs api worker-reader
+worker-agent | grep <batch_id>` follows `read_document` → `transcribe_page` → `classify_document` →
+`extract_document` → `group_batch` → `process_pack`. Re-upload queues nothing; `make kill-reader`
+mid-batch is recovered by the reaper.
+
+**Talking point:** "Celery moves the volume, each task is one small step. The model reads and
+classifies; code checks every form and decides every route."
+
+---
+
+## Next stage: 5 `safety-middleware`
+
+Remember: `crossexam` → `docket-ai`, no OTel imports (drop any `metrics.*` calls the reference has),
+no GCP. Branch workflow: fetch, create the branch on the remote from `origin/main`, leave changes
+uncommitted for diff review. Stage 5 also sets `max_retries` back to 0 in `agents/llm.py`.
+
+Later stages (5-8) are described in the plan: `safety-middleware`,
 `human-in-the-loop` (tools, exception agent, `/packs/*/decisions`, pgvector), `exports-and-quality`,
 `react-and-tests` (`web/`, `app/ui/server.py` without the GCP token code, `tests/`). In every one,
 leave out the reference's `metrics.*` / tracing calls.
