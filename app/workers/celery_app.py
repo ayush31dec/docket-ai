@@ -1,8 +1,8 @@
 """Celery: bulk orchestration.
 
 Two worker pools consume different queues, so each one scales for its own reason:
-  reader.*  - read an uploaded file: pick a reader, split a bundle, fill and check each paper
-  agent.*   - group a batch into shipments, match them, run the supervisor agent
+  reader.*  - read an uploaded file (format, text layer) and transcribe scanned pages, one task per page
+  agent.*   - classifier, extractors, grouping, matching, supervisor
 
 Each pool listens to urgent, normal and bulk queues in that order. With the Redis broker a worker
 pops from the first non-empty queue in its list, so urgent work is never stuck behind a backlog.

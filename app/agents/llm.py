@@ -29,6 +29,9 @@ def get_chat_model(tier_or_name: str = "mid", **kwargs: Any) -> BaseChatModel:
     }.get(tier_or_name, tier_or_name)
 
     provider = settings.llm_provider
+    # Stage 4 has no retry middleware yet, so the client keeps a couple of its own retries (429s, blips).
+    # Stage 5 moves retries into visible middleware and sets this back to 0.
+    kwargs.setdefault("max_retries", 2)
     if settings.llm_temperature is not None:
         kwargs.setdefault("temperature", settings.llm_temperature)
     if provider == "fake":
@@ -41,13 +44,12 @@ def get_chat_model(tier_or_name: str = "mid", **kwargs: Any) -> BaseChatModel:
         return ChatGoogleGenerativeAI(
             model=name,
             google_api_key=settings.google_api_key or None,
-            max_retries=0,  # retries are handled by ModelRetryMiddleware so they are visible
             **kwargs,
         )
     if provider == "openai":
         from langchain_openai import ChatOpenAI
 
-        return ChatOpenAI(model=name, api_key=settings.openai_api_key or None, max_retries=0, **kwargs)
+        return ChatOpenAI(model=name, api_key=settings.openai_api_key or None, **kwargs)
     raise ValueError(f"Unknown LLM_PROVIDER {provider}")
 
 
