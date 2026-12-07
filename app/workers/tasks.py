@@ -1,36 +1,43 @@
-"""Celery tasks: thin wrappers around app/services/pipeline.py.
+"""Celery tasks: thin wrappers around app/services/pipeline.py. One small task per step, so one slow
+page or one slow paper never holds up the rest of the batch.
 
-    POST /batches --> read_one (reader.*, one per uploaded file)
-                         | when the batch's last file is read
+    POST /batches --> read_document        (reader.*, one per uploaded file)
+                         | scans: one page task each        | text/JSON: straight on
+                         v                                   v
+                      transcribe_page      (reader.*)     classify_document (agent.*, one per file)
+                         | last page done                    | one paper, or one child per paper
+                         +-------------------------------->  v
+                                                          extract_document (agent.*, one per paper)
+                         | when the batch's last paper is done
                          v
-                      finalize_batch_task (agent.*, one per batch)
+                      group_batch (agent.*, one per batch) --> process_pack (agent.*, one per shipment)
 
-Every task is safe to run twice: read_one claims its file first, so a redelivered or duplicated
-message does nothing; reap_stale (run by celery beat) gives abandoned work back to the queue.
+Every task is safe to run twice: each step claims its file first (one atomic UPDATE), so a redelivered
+or duplicated message does nothing; reap_stale (run by celery beat) gives abandoned work back to the queue.
 
 A bundle scan holds several papers in one file. Its Document row becomes the *parent* of one child
-Document per paper found inside it (DocStatus.split), and each child gets its own Extraction row.
-
-Stage 4 splits read_one into main's finer chain (read -> transcribe page -> classify -> extract)
-and finalize_batch into group_batch -> process_pack, so one slow page never holds up a batch.
+Document per paper the classifier finds inside it (DocStatus.split), and each child is extracted on its own.
 """
 from __future__ import annotations
 
 import time
 from contextlib import contextmanager
 
-from app.db.models import Document, DocStatus, Extraction
-from app.db.session import session_scope
-from app.ingestion.storage import get_storage
+import httpx
+import redis
+
+from app.config import settings
+from app.db.models import DocStatus
 from app.observability.logging import bind, clear, get_logger
-from app.services.pipeline import (claim_document, finalize_batch, read_papers, reap_stale as find_stale_work,
-                                   release_document, try_finish_batch)
+from app.services import pipeline
 from app.workers.celery_app import celery_app, queue_for
 
-PROMPT_VERSION = "stage1-v1"
-RETRYABLE = (ConnectionError, OSError, TimeoutError)
+# Transient: network blips and the model API dropping a connection (httpx.RemoteProtocolError, ReadTimeout, ...).
+RETRYABLE = (ConnectionError, OSError, TimeoutError, httpx.TransportError)
 
 log = get_logger(__name__)
+_redis = redis.Redis.from_url(settings.redis_url)
+DAY = 86400
 
 
 @contextmanager
@@ -50,76 +57,129 @@ def _observe(task: str, **ids):
         clear()
 
 
-@celery_app.task(bind=True, max_retries=3, autoretry_for=RETRYABLE, retry_backoff=True)
-def read_one(self, document_id: str) -> None:
-    """Read one uploaded file and save one Extraction per paper inside it. When the batch's last
-    file is done, queue finalize_batch_task on the agent pool."""
-    with _observe("read_one", document_id=document_id):
-        if not claim_document(document_id, {DocStatus.queued}, DocStatus.reading):
-            log.info("claim_not_won")  # another worker has it, or it is already read: nothing to do
-            return
-        try:
-            batch_id = _read_and_save(document_id)
-        except Exception as exc:
-            release_document(document_id, str(exc))  # so the retry (or the reaper) can claim it again
-            raise
-        _queue_finalize_if_last(batch_id)
-
-
-def _read_and_save(document_id: str) -> str:
-    with session_scope() as db:
-        doc = db.get(Document, document_id)
-        data = get_storage().get(doc.storage_path)
-        bind(batch_id=doc.batch_id, filename=doc.filename)
-        papers = read_papers(doc.filename, data)
-        log.info("papers_found", count=len(papers), kinds=[p["kind"] for p in papers])
-
-        if len(papers) == 1:
-            targets = [(doc, papers[0])]
-            doc.status = DocStatus.extracted
-        else:
-            doc.status = DocStatus.split  # parent of split children; terminal for the parent itself
-            targets = []
-            for i, p in enumerate(papers):
-                child = Document(batch_id=doc.batch_id, parent_id=doc.id, filename=f"{doc.filename}#{i + 1}",
-                                 storage_path=doc.storage_path, status=DocStatus.extracted)
-                db.add(child)
-                db.flush()
-                targets.append((child, p))
-
-        for target_doc, p in targets:
-            db.add(Extraction(document_id=target_doc.id, doc_type=p["kind"], data=p["form"],
-                              confidence=p["form"].get("confidence", 1.0), model="gemini-3.5-flash-lite",
-                              prompt_version=PROMPT_VERSION, validation_issues=p["issues"]))
-        return doc.batch_id
-
-
-def _queue_finalize_if_last(batch_id: str) -> None:
-    if try_finish_batch(batch_id):  # true for exactly one worker, however many finish together
-        log.info("batch_read")
-        finalize_batch_task.apply_async((batch_id,), queue=queue_for("agent"))
-
-
-@celery_app.task(bind=True, max_retries=3)
-def finalize_batch_task(self, batch_id: str) -> None:
-    """Group the batch into shipments, match each one, let the supervisor explain the flagged ones."""
-    with _observe("finalize_batch", batch_id=batch_id):
-        finalize_batch(batch_id)
-
-
 def enqueue_document(document_id: str, priority: str = "normal") -> None:
-    read_one.apply_async((document_id,), queue=queue_for("reader", priority))
+    read_document.apply_async((document_id,), queue=queue_for("reader", priority))
 
 
+# ------------------------------------------------------------------------------- reading
+@celery_app.task(bind=True, max_retries=3, autoretry_for=RETRYABLE, retry_backoff=True, retry_jitter=True)
+def read_document(self, document_id: str) -> None:
+    """Detect the format and get each page's text. Scans fan out to one transcribe_page task per page."""
+    with _observe("read_document", document_id=document_id):
+        try:
+            out = pipeline.read_step(document_id)
+        except Exception as exc:
+            pipeline.release_document(document_id, str(exc))  # so the retry (or the reaper) can claim it again
+            _after_terminal(document_id)  # if that was the last attempt, the batch must not wait for it
+            raise
+        prio = pipeline.priority_of_doc(document_id)
+        if out["next"] == "skip":
+            log.info("claim_not_won")  # another worker has it, or it is already read: nothing to do
+        elif out["next"] == "vision":
+            _redis.delete(f"pages_done:{document_id}", f"classify_queued:{document_id}")
+            _redis.set(f"pages_total:{document_id}", len(out["pages"]), ex=DAY)
+            log.info("pages_to_transcribe", count=len(out["pages"]))
+            for page_index in out["pages"]:
+                transcribe_page.apply_async((document_id, page_index), queue=queue_for("reader", prio))
+        elif out["next"] == "classify":
+            classify_document.apply_async((document_id,), queue=queue_for("agent", prio))
+        else:  # "done": government JSON, nothing left to read
+            _after_terminal(document_id)
+
+
+@celery_app.task(bind=True, max_retries=5, autoretry_for=RETRYABLE, retry_backoff=True, retry_jitter=True)
+def transcribe_page(self, document_id: str, page_index: int) -> None:
+    """One scanned page per task, so a 40-page bundle is read by many workers at once. The last page to
+    finish (counted in a Redis set, so a redelivered page counts once) queues the classifier, once."""
+    with _observe("transcribe_page", document_id=document_id, page=page_index):
+        pipeline.transcribe_step(document_id, page_index)
+        _redis.sadd(f"pages_done:{document_id}", page_index)
+        _redis.expire(f"pages_done:{document_id}", DAY)
+        total = int(_redis.get(f"pages_total:{document_id}") or 0)
+        if _redis.scard(f"pages_done:{document_id}") >= total and _redis.set(
+                f"classify_queued:{document_id}", 1, nx=True, ex=DAY):
+            pipeline.mark_read(document_id)
+            log.info("all_pages_read", pages=total)
+            classify_document.apply_async((document_id,),
+                                          queue=queue_for("agent", pipeline.priority_of_doc(document_id)))
+
+
+# ------------------------------------------------------------------------------- agents
+@celery_app.task(bind=True, max_retries=3, autoretry_for=RETRYABLE, retry_backoff=True, retry_jitter=True)
+def classify_document(self, document_id: str) -> None:
+    """The classifier agent splits the file into papers. Each paper then goes to extract_document."""
+    with _observe("classify_document", document_id=document_id):
+        try:
+            ready = pipeline.classify_step(document_id)
+        except Exception as exc:
+            pipeline.release_document(document_id, str(exc), back_to=DocStatus.read)
+            _after_terminal(document_id)  # if that was the last attempt, the batch must not wait for it
+            raise
+        prio = pipeline.priority_of_doc(document_id)
+        for child_id in ready:
+            extract_document.apply_async((child_id,), queue=queue_for("agent", prio))
+        if not ready:  # nothing to extract (cover letter), or another worker already did this
+            _after_terminal(document_id)
+
+
+@celery_app.task(bind=True, max_retries=3, autoretry_for=RETRYABLE, retry_backoff=True, retry_jitter=True)
+def extract_document(self, document_id: str) -> None:
+    """The extractor agent fills the paper's form; code checks it; one retry with a stronger model."""
+    with _observe("extract_document", document_id=document_id):
+        try:
+            pipeline.extract_step(document_id)
+        except Exception as exc:
+            pipeline.release_document(document_id, str(exc), back_to=DocStatus.ready)
+            _after_terminal(document_id)  # if that was the last attempt, the batch must not wait for it
+            raise
+        _after_terminal(document_id)
+
+
+def _after_terminal(document_id: str) -> None:
+    """A paper reached a final state: if it was the batch's last, queue the grouping step."""
+    batch_id = pipeline.batch_of(document_id)
+    if batch_id:
+        _queue_group_if_last(batch_id)
+
+
+def _queue_group_if_last(batch_id: str) -> None:
+    if pipeline.try_finish_batch(batch_id):  # true for exactly one worker, however many finish together
+        log.info("batch_read", batch_id=batch_id)
+        group_batch.apply_async((batch_id,), queue=queue_for("agent", "urgent"))
+
+
+@celery_app.task(bind=True, max_retries=3, autoretry_for=RETRYABLE, retry_backoff=True)
+def group_batch(self, batch_id: str) -> None:
+    """Group the batch's papers into shipments (plain code), then match each shipment on its own task."""
+    with _observe("group_batch", batch_id=batch_id):
+        for pack_id in pipeline.group_step(batch_id):
+            process_pack.apply_async((pack_id,),
+                                     queue=queue_for("agent", pipeline.priority_of_pack(pack_id)))
+
+
+@celery_app.task(bind=True, max_retries=3, autoretry_for=RETRYABLE, retry_backoff=True, retry_jitter=True)
+def process_pack(self, pack_id: str) -> None:
+    """Match one shipment; the supervisor explains it if it is not a clean auto_approve."""
+    with _observe("process_pack", pack_id=pack_id):
+        pipeline.process_pack_step(pack_id)
+
+
+# ------------------------------------------------------------------------------- housekeeping
 @celery_app.task
 def reap_stale() -> dict:
     """Run by celery beat every minute: put back work whose worker went quiet for longer than the lease."""
     with _observe("reap_stale"):
-        found = find_stale_work()
+        found = pipeline.reap_stale()
         for document_id in found["read"]:
-            read_one.apply_async((document_id,), queue=queue_for("reader", "urgent"))
+            read_document.apply_async((document_id,), queue=queue_for("reader", "urgent"))
+        for document_id in found["classify"]:
+            classify_document.apply_async((document_id,), queue=queue_for("agent", "urgent"))
+        for document_id in found["extract"]:
+            extract_document.apply_async((document_id,), queue=queue_for("agent", "urgent"))
+        for pack_id in found["process"]:
+            process_pack.apply_async((pack_id,), queue=queue_for("agent", "urgent"))
         for batch_id in found["finish"]:
-            _queue_finalize_if_last(batch_id)
+            _queue_group_if_last(batch_id)
         counts = {kind: len(ids) for kind, ids in found.items()}
         if any(counts.values()):
             log.warning("requeued_stale_work", **counts)
