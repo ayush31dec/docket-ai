@@ -1,4 +1,4 @@
-"""The screen: one page, no build step (stage 8 replaces it with the React app in web/). It calls the same routes everyone else here calls
+"""The screen: one page, no build step (the React app in web/ replaces it). It calls the same routes everyone else here calls
 (POST /batches, GET /batches, GET /batches/{id}/shipments, POST /shipments/{id}/decide) -- there is
 no shortcut it takes that a curl command could not also take."""
 

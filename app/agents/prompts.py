@@ -2,7 +2,7 @@
 
 Jobs: copy a scanned page into text (TRANSCRIBE), split a file into papers (CLASSIFIER), fill one
 paper's form (EXTRACTOR), link stray papers and run the match engine (RECONCILER), and decide where a
-shipment goes next (SUPERVISOR, which calls the reconciler as a tool). Stage 6 adds EXCEPTION: the
+shipment goes next (SUPERVISOR, which calls the reconciler as a tool). Also EXCEPTION: the
 specialist that investigates a pack the supervisor sent to 'investigate'.
 """
 

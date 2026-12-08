@@ -1,7 +1,7 @@
 """Read-only tools the agents may call. They only query; none can change data.
 
-The classifier and extractors use the first six; the reconciler (stage 5) adds pack_overview,
-find_related_docs, match_engine and tolerance_rules. The exception agent (stage 6) adds po_grn_lookup,
+The classifier and extractors use the first six; the reconciler adds pack_overview,
+find_related_docs, match_engine and tolerance_rules. The exception agent adds po_grn_lookup,
 supplier_history, similar_cases and duplicate_search.
 """
 

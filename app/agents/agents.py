@@ -1,6 +1,6 @@
 """Every model call in the system lives in this file. Everything else is plain code.
 
-Five model jobs (stage 4 split "fill the form" into classify + extract):
+Five model jobs:
   classify    one uploaded file's pages -> segments: where each paper starts and ends   (Classification)
   extract     one paper's text -> its typed form (InvoiceData, PackingListData, ...)    (small model,
               then once more with the strong model if the code checks fail)
@@ -12,8 +12,8 @@ Code has the last word: `_repair_segments` makes sure every page is covered exac
 validation rules in app/rules/validation.py judge every form, and the supervisor's route can only
 make a shipment stricter (stricter_route in app/services/pipeline.py).
 
-Every agent gets the same safety stack from app/agents/middleware/stack.py (stage 5).
-Stage 6 adds the exception agent: it investigates a pack with read-only tools, then proposes a fix and
+Every agent gets the same safety stack from app/agents/middleware/stack.py.
+The exception agent also exists: it investigates a pack with read-only tools, then proposes a fix and
 a supplier email. Those two writes are held by HumanInTheLoopMiddleware until a person decides, and its
 thread is saved in Postgres, so any worker can resume it hours later.
 """

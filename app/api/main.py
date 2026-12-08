@@ -153,7 +153,7 @@ def _shipment_json(p: ShipmentPack) -> dict:
             "debit_note_amount": debit, "finding": p.finding}
 
 
-# ------------------------------------------------------------------------------- stage 6: the agent's proposals
+# ------------------------------------------------------------------------------- the agent's proposals
 def _pack_json(p: ShipmentPack, actions: list[PendingAction], audit: list[ReviewAction]) -> dict:
     return {**_shipment_json(p), "batch_id": p.batch_id, "supplier_gstin": p.supplier_gstin, "flags": p.flags,
             "proposal": p.proposal, "match_result": p.match_result,

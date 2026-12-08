@@ -14,7 +14,7 @@ The model is called in four places, all in app/agents (vision, classify, extract
 Everything else -- which reader to use, whether a form is valid, which papers belong together,
 what to pay -- is plain code.
 
-Every step is safe to run twice (stage 3):
+Every step is safe to run twice:
   1. files are deduplicated by content hash on intake (ingest_file),
   2. work is *claimed* with one atomic UPDATE before it starts (claim_document); the claim carries a
      lease, so if a worker dies the reaper (reap_stale) puts the work back after the lease runs out,

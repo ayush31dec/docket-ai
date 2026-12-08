@@ -1,4 +1,4 @@
-# Python libraries, pinned to the versions the full system uses. Each stage adds only what it needs.
+# Python libraries, pinned to the versions the full system uses.
 
 # Reading papers and talking to the model
 langchain==1.4.6

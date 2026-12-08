@@ -1,0 +1,108 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Docket AI - Stats mockup</title><style>/* Palette: warm espresso sidebar, cream page, one muted copper accent; status colours are earthy and desaturated. */
+:root {
+  --navy: #2b2622; --navy-2: #3a332d; --on-navy: #ddd3c7; --on-navy-dim: #a89c8d;
+  --page: #f6f2ec; --card: #fffdfa; --line: #e4dccf; --line-soft: #efe9de;
+  --ink: #2a241f; --ink-2: #5a5047; --ink-3: #8a7f73;
+  --accent: #a0613a; --accent-dark: #854d2b; --accent-soft: #f3e7dc;
+  --ok: #4d6b3c; --ok-bg: #e8eedd; --warn: #8a6317; --warn-bg: #f5ead0;
+  --bad: #9a3a30; --bad-bg: #f6e0db; --info: #5b5a7a; --info-bg: #e8e6ef; --mute: #5a5047; --mute-bg: #eee8de;
+}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;font:14px/1.5 "Segoe UI",system-ui,sans-serif;color:var(--ink);background:var(--page)}
+.shell{display:flex;min-height:100vh}
+aside{width:228px;background:var(--navy);color:var(--on-navy);padding:20px 16px;display:flex;flex-direction:column;position:sticky;top:0;height:100vh}
+.brand{font-weight:600;font-size:17px;letter-spacing:.02em;margin-bottom:26px;color:#fff}
+nav a{display:flex;justify-content:space-between;padding:8px 12px;border-radius:6px;color:var(--on-navy);text-decoration:none;margin-bottom:2px}
+nav a:hover{background:var(--navy-2)}
+nav a.active{background:var(--navy-2);color:#fff;font-weight:600;box-shadow:inset 3px 0 0 #d9a67f}
+.badge{background:#b5533f;color:#fff;border-radius:10px;padding:0 7px;font-size:12px}
+.grow{flex:1}
+.lbl{display:block;font-size:12px;color:var(--ink-3);margin-bottom:4px}
+aside .lbl{color:var(--on-navy-dim)}
+input[type=text],input:not([type]),select{width:100%;padding:7px 9px;border:1px solid var(--line);border-radius:6px;margin-bottom:12px;font:inherit;color:var(--ink);background:#fff}
+aside input,aside select{border-color:#51473d;background:var(--navy-2);color:#fff}
+.icons{display:flex;gap:8px}
+.icons a{display:flex;align-items:center;gap:6px;border:1px solid #51473d;border-radius:6px;padding:5px 9px;color:var(--on-navy);text-decoration:none;font-size:12px}
+.icons a:hover{background:var(--navy-2);color:#fff}
+.icons svg{width:16px;height:16px;fill:currentColor}
+main{flex:1;min-width:0;padding:30px 38px;max-width:1040px}
+h1{margin:0 0 4px;font-size:22px;font-weight:600;color:var(--navy)}
+.sub{color:var(--ink-3);margin:0 0 22px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px 18px;margin-bottom:16px;box-shadow:0 1px 2px rgba(60,40,20,.05)}
+.drop{border:1.5px dashed #d3b79f;background:var(--accent-soft);border-radius:8px;padding:34px;text-align:center;color:var(--accent-dark);margin-bottom:12px;cursor:pointer}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--line-soft)}
+th{font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:.05em;font-weight:600}
+tr.sel td{background:var(--accent-soft)}
+.click{cursor:pointer}.click:hover td{background:#faf6f0}
+.tag{display:inline-block;border-radius:4px;padding:1px 8px;font-size:12px;font-weight:600}
+.g{background:var(--ok-bg);color:var(--ok)}.y{background:var(--warn-bg);color:var(--warn)}.r{background:var(--bad-bg);color:var(--bad)}
+.b{background:var(--info-bg);color:var(--info)}.n{background:var(--mute-bg);color:var(--mute)}
+button{background:var(--accent);color:#fff;border:0;border-radius:6px;padding:7px 16px;font:inherit;font-size:13px;font-weight:600;cursor:pointer}
+button:hover{background:var(--accent-dark)}
+button.rej{background:#fff;color:var(--bad);border:1px solid #dcaaa2}button.rej:hover{background:var(--bad-bg)}
+button:disabled{opacity:.5;cursor:default}
+.radio{display:flex;gap:10px;margin:8px 0 14px}
+.radio label{border:1px solid var(--line);border-radius:8px;padding:8px 12px;background:#fff;flex:1;cursor:pointer}
+.radio label.on{border-color:var(--accent);background:var(--accent-soft)}
+.radio input{margin-right:6px;accent-color:var(--accent)}
+.radio small{display:block;color:var(--ink-3)}
+.ok{color:var(--ok);margin-top:10px}.err{color:var(--bad);margin-top:10px}.muted{color:var(--ink-3)}
+a{color:var(--accent)}
+.quote{background:#f8f4ed;border-left:3px solid #cbb9a4;padding:8px 12px;margin:8px 0;color:var(--ink-2);white-space:pre-wrap}
+.pre{white-space:pre-wrap}
+.filters{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px}
+.chip{background:#fff;color:var(--ink-2);border:1px solid var(--line);border-radius:14px;padding:3px 12px}
+.chip:hover{background:var(--mute-bg)}
+.chip.on{background:var(--accent-soft);color:var(--accent-dark);border-color:#d3b79f}
+
+nav a.on{background:var(--navy-2);color:#fff;font-weight:600;box-shadow:inset 3px 0 0 #d9a67f}
+.note{background:var(--warn-bg);padding:8px 12px;border-radius:8px;margin-bottom:18px;font-size:12px;color:var(--warn)}
+.head{display:flex;justify-content:space-between;align-items:flex-start}.head select{width:auto;margin:0}
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:14px}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:14px 16px;box-shadow:0 1px 2px rgba(60,40,20,.05)}
+.tile .k{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--ink-3);font-weight:600}
+.tile .v{font-size:28px;font-weight:600;color:var(--navy);margin:2px 0}.tile .h{font-size:12px;color:var(--ink-3)}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.row{display:grid;grid-template-columns:150px 1fr 36px;align-items:center;gap:10px;margin:8px 0;font-size:13px}
+.bar{background:var(--line-soft);border-radius:4px;height:8px}.bar i{display:block;height:8px;border-radius:4px;background:var(--accent)}
+.row b{text-align:right}
+</style></head><body><div class="shell"><aside>
+<div class="brand">&#9670; Docket AI</div>
+<nav><a>Upload</a><a>Batches</a><a>Review <span class="badge">2</span></a><a>Export</a><a class="on">Stats</a></nav>
+<div class="grow"></div>
+<label class="lbl">Your name</label><input value="Ayush">
+<label class="lbl">Acting as</label><select><option>Finance manager</option></select>
+<div class="icons"><a href="https://github.com/ayush31dec/docket-ai" target="_blank">GitHub</a><a href="https://github.com/ayush31dec/docket-ai#readme" target="_blank">README</a></div>
+</aside><main>
+<div class="note">Static mockup of the Stats page (sample numbers). Not the real app.</div>
+<div class="head"><div><h1>Stats</h1><p class="sub">Quality of the last 30 days. Refreshes every 30 seconds.</p></div>
+<select><option>Last 24 hours</option><option>Last 7 days</option><option selected>Last 30 days</option></select></div>
+
+<div class="tiles">
+ <div class="tile"><div class="k">Automation rate</div><div class="v">62%</div><div class="h">auto-approved / decided</div></div>
+ <div class="tile"><div class="k">Papers read</div><div class="v">48</div><div class="h">extracted successfully</div></div>
+ <div class="tile"><div class="k">Failed papers</div><div class="v">1</div><div class="h">could not be read</div></div>
+ <div class="tile"><div class="k">LLM cost</div><div class="v">$0.4210</div><div class="h">$0.0088 per paper</div></div>
+</div>
+<div class="two" style="margin-bottom:14px">
+ <div class="tile"><div class="k">Low-confidence reads</div><div class="v">4.2%</div><div class="h">extractions under 0.8 confidence</div></div>
+ <div class="tile"><div class="k">Escalated to strong model</div><div class="v">2.1%</div><div class="h">re-read after checks failed</div></div>
+</div>
+<div class="two">
+ <div class="card"><b>Shipments by status</b>
+  <div class="row"><span>approved</span><div class="bar"><i style="width:100%"></i></div><b>3</b></div>
+  <div class="row"><span>exported</span><div class="bar"><i style="width:67%"></i></div><b>2</b></div>
+  <div class="row"><span>awaiting approval</span><div class="bar"><i style="width:33%"></i></div><b>1</b></div>
+  <div class="row"><span>rejected</span><div class="bar"><i style="width:33%"></i></div><b>1</b></div></div>
+ <div class="card"><b>Routes chosen</b>
+  <div class="row"><span>auto_approve</span><div class="bar"><i style="width:100%"></i></div><b>5</b></div>
+  <div class="row"><span>investigate</span><div class="bar"><i style="width:40%"></i></div><b>2</b></div>
+  <div class="row"><span>human_review</span><div class="bar"><i style="width:20%"></i></div><b>1</b></div></div>
+</div>
+<div class="card"><b>LLM cost by agent</b>
+ <table><thead><tr><th>Agent</th><th>Cost (USD)</th></tr></thead><tbody>
+ <tr><td>extractor</td><td>$0.2650</td></tr><tr><td>classifier</td><td>$0.0820</td></tr>
+ <tr><td>exception_resolver</td><td>$0.0510</td></tr><tr><td>supervisor</td><td>$0.0230</td></tr></tbody></table>
+ <p class="muted">When nothing happened in the window, this page shows: "No activity in this window yet."</p></div>
+</main></div></body></html>
