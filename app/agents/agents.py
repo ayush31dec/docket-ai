@@ -12,13 +12,16 @@ Code has the last word: `_repair_segments` makes sure every page is covered exac
 validation rules in app/rules/validation.py judge every form, and the supervisor's route can only
 make a shipment stricter (stricter_route in app/services/pipeline.py).
 
-Every agent gets the same safety stack from app/agents/middleware/stack.py (stage 5). Stage 6 adds the
-resumable exception agent.
+Every agent gets the same safety stack from app/agents/middleware/stack.py (stage 5).
+Stage 6 adds the exception agent: it investigates a pack with read-only tools, then proposes a fix and
+a supplier email. Those two writes are held by HumanInTheLoopMiddleware until a person decides, and its
+thread is saved in Postgres, so any worker can resume it hours later.
 """
 from __future__ import annotations
 
 import json
 from functools import lru_cache
+from typing import Any
 
 from langchain.agents import create_agent
 from langchain.agents.structured_output import ToolStrategy
@@ -29,12 +32,22 @@ from app.agents import prompts
 from app.agents.context import AgentContext
 from app.agents.llm import get_chat_model, model_name
 from app.agents.middleware.stack import build_middleware
-from app.agents.tools.read_tools import CLASSIFIER_TOOLS, EXTRACTOR_TOOLS, RECONCILER_TOOLS, match_engine, pack_overview
+from app.agents.tools.read_tools import (
+    CLASSIFIER_TOOLS,
+    EXCEPTION_READ_TOOLS,
+    EXTRACTOR_TOOLS,
+    RECONCILER_TOOLS,
+    match_engine,
+    pack_overview,
+)
+from app.agents.tools.write_tools import HITL_CONFIG, WRITE_TOOLS
+from app.config import settings
 from app.schemas import (
     DOC_FAMILY,
     SCHEMA_BY_TYPE,
     Classification,
     DocType,
+    ExceptionFinding,
     ReconciliationReport,
     SupervisorDecision,
 )
@@ -157,3 +170,57 @@ def supervise(ctx: AgentContext) -> SupervisorDecision:
         {"messages": [HumanMessage("Decide where this shipment pack goes next.")]}, context=ctx,
         config=ctx.run_config())
     return result["structured_response"]
+
+
+# ----------------------------------------------------------------------------- exception resolver
+_saver = None
+
+
+def _checkpointer():
+    """Postgres checkpointer: the agent's thread survives worker restarts, so a person can
+    approve hours later and any worker can resume it."""
+    global _saver
+    if _saver is None:
+        import atexit
+
+        from langgraph.checkpoint.postgres import PostgresSaver
+        from psycopg_pool import ConnectionPool
+
+        pool = ConnectionPool(settings.psycopg_dsn, max_size=5, open=True,
+                              kwargs={"autocommit": True, "prepare_threshold": 0})
+        atexit.register(pool.close)
+        _saver = PostgresSaver(pool)
+    return _saver
+
+
+def use_checkpointer(saver) -> None:
+    """Tests inject an in-memory saver."""
+    global _saver
+    _saver = saver
+
+
+def build_exception_agent():
+    return create_agent(
+        get_chat_model("strong"), tools=[*EXCEPTION_READ_TOOLS, *WRITE_TOOLS], system_prompt=prompts.EXCEPTION,
+        middleware=build_middleware(kind="exception", hitl_tools=HITL_CONFIG),
+        response_format=ToolStrategy(ExceptionFinding), context_schema=AgentContext,
+        checkpointer=_checkpointer(), name="exception_resolver",
+    )
+
+
+def run_exception_agent(ctx: AgentContext, thread_id: str, resume: dict | None = None) -> dict[str, Any]:
+    """Start (resume=None) or resume an investigation. Returns
+    {"interrupt": [...action requests...]} when waiting for a person, or
+    {"finding": ExceptionFinding} when finished."""
+    from langgraph.types import Command
+
+    agent = build_exception_agent()
+    config = {**ctx.run_config(), "configurable": {"thread_id": thread_id}}
+    payload: Any = Command(resume=resume) if resume is not None else {
+        "messages": [HumanMessage("Investigate this shipment pack and propose a resolution.")]}
+    result = agent.invoke(payload, context=ctx, config=config)
+    interrupts = result.get("__interrupt__") or []
+    if interrupts:
+        value = interrupts[0].value
+        return {"interrupt": value.get("action_requests", []), "review_configs": value.get("review_configs", [])}
+    return {"finding": result.get("structured_response")}

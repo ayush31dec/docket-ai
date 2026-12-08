@@ -1,23 +1,26 @@
 """Read-only tools the agents may call. They only query; none can change data.
 
 The classifier and extractors use the first six; the reconciler (stage 5) adds pack_overview,
-find_related_docs, match_engine and tolerance_rules. The exception-agent tools (po_grn_lookup,
-similar_cases, ...) arrive in stage 6.
+find_related_docs, match_engine and tolerance_rules. The exception agent (stage 6) adds po_grn_lookup,
+supplier_history, similar_cases and duplicate_search.
 """
 
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 
 from langchain.tools import ToolRuntime, tool
 from sqlalchemy import func, select
 
 from app.agents.context import AgentContext
 from app.config import settings
-from app.db.models import Document, Extraction, PackDocument, Product, ShipmentPack, Supplier
+from app.db.models import (Document, Extraction, GoodsReceipt, PackDocument, Product, PurchaseOrder, Resolution,
+                           ShipmentPack, Supplier)
 from app.db.session import session_scope
 from app.rules.match_engine import run_match
-from app.rules.normalize import gstin_is_valid
+from app.rules.dedupe import find_invoice_duplicates
+from app.rules.normalize import gstin_is_valid, norm_po
 from app.schemas import DocType
 
 
@@ -166,6 +169,85 @@ def tolerance_rules(supplier_gstin: str) -> str:
         })
 
 
+# ---------------------------------------------------------------- exception tools
+@tool
+def po_grn_lookup(po_number: str) -> str:
+    """Full purchase order and every goods receipt recorded against it."""
+    with session_scope() as s:
+        po = s.scalars(select(PurchaseOrder).where(PurchaseOrder.po_number == norm_po(po_number))).first()
+        if not po:
+            return f"No purchase order {po_number}."
+        grns = s.scalars(select(GoodsReceipt).where(GoodsReceipt.po_id == po.id)).all()
+        return _j({
+            "po_number": po.po_number, "order_date": po.order_date, "supplier": po.supplier.name,
+            "lines": [{"sku": line.sku, "qty_cartons": line.qty_cartons, "price_per_carton": line.price_per_carton}
+                      for line in po.lines],
+            "goods_receipts": [{"grn": g.grn_number, "received": g.received_date, "vehicle": g.vehicle_no,
+                                "lines": [{"sku": gl.sku, "qty_cartons": gl.qty_cartons, "batch": gl.batch_no}
+                                          for gl in g.lines]} for g in grns],
+        })
+
+
+@tool
+def supplier_history(supplier_gstin: str) -> str:
+    """A supplier's track record: past resolved exceptions, debit notes and pack outcomes."""
+    with session_scope() as s:
+        g = supplier_gstin.strip().upper()
+        sup = s.scalars(select(Supplier).where(Supplier.gstin == g)).first()
+        res = s.scalars(select(Resolution).where(Resolution.supplier_gstin == g)
+                        .order_by(Resolution.created_at.desc()).limit(10)).all()
+        outcomes = dict(s.execute(select(ShipmentPack.status, func.count()).where(ShipmentPack.supplier_gstin == g)
+                                  .group_by(ShipmentPack.status)).all())
+        return _j({
+            "supplier": sup.name if sup else None, "email": sup.email if sup else None,
+            "pack_outcomes": {k.value if hasattr(k, "value") else k: v for k, v in outcomes.items()},
+            "past_exceptions": [{"id": r.id, "date": r.created_at.date(), "issues": r.issue_codes,
+                                 "resolution": r.resolution, "debit_note": r.debit_note_amount} for r in res],
+            "total_debit_notes": sum((r.debit_note_amount or Decimal("0") for r in res), Decimal("0")),
+        })
+
+
+@tool
+def similar_cases(description: str, runtime: ToolRuntime[AgentContext]) -> str:
+    """Search past RESOLVED exceptions similar to a description (semantic search when
+    embeddings are available, otherwise same supplier and same issue codes)."""
+    from app.agents.llm import embed_text
+
+    with session_scope() as s:
+        pack = s.get(ShipmentPack, runtime.context.pack_id) if runtime.context.pack_id else None
+        vec = embed_text(description)
+        if vec is not None:
+            rows = s.scalars(select(Resolution).where(Resolution.embedding.isnot(None))
+                             .order_by(Resolution.embedding.cosine_distance(vec)).limit(5)).all()
+        else:
+            q = select(Resolution).order_by(Resolution.created_at.desc()).limit(50)
+            rows = s.scalars(q).all()
+            codes = set(pack.issue_codes or []) if pack else set()
+
+            def score(r):
+                return (2 if pack and r.supplier_gstin == pack.supplier_gstin else 0) + len(codes & set(r.issue_codes))
+
+            rows = [r for r in sorted(rows, key=score, reverse=True) if score(r) > 0][:5]
+        if not rows:
+            return "No similar past cases."
+        return _j([{"case_id": r.id, "supplier_gstin": r.supplier_gstin, "issues": r.issue_codes,
+                    "summary": r.summary, "resolution": r.resolution, "debit_note": r.debit_note_amount,
+                    "date": r.created_at.date()} for r in rows])
+
+
+@tool
+def duplicate_search(supplier_gstin: str, invoice_number: str, total: float, invoice_date: str,
+                     runtime: ToolRuntime[AgentContext]) -> str:
+    """Invoices with the same supplier and number, or same amount within a few days."""
+    with session_scope() as s:
+        hits = find_invoice_duplicates(
+            s, runtime.context.document_id or "-",
+            {"supplier_gstin": supplier_gstin, "invoice_number": invoice_number, "total": total,
+             "invoice_date": invoice_date},
+            settings.duplicate_date_window_days)
+        return _j(hits) if hits else "No duplicates found."
+
+
 @tool
 def pack_overview(runtime: ToolRuntime[AgentContext]) -> str:
     """Every document in the current pack with its extracted fields."""
@@ -184,3 +266,5 @@ def pack_overview(runtime: ToolRuntime[AgentContext]) -> str:
 CLASSIFIER_TOOLS = [page_text, page_image, doc_type_catalog]
 EXTRACTOR_TOOLS = [hsn_lookup, gstin_check, unit_convert]
 RECONCILER_TOOLS = [pack_overview, find_related_docs, match_engine, tolerance_rules]
+EXCEPTION_READ_TOOLS = [pack_overview, match_engine, po_grn_lookup, supplier_history, similar_cases,
+                        duplicate_search, tolerance_rules]
