@@ -86,7 +86,7 @@ async function loadShipments(batchId) {
   body.innerHTML = '';
   for (const p of rows) {
     const tr = document.createElement('tr');
-    const canDecide = p.status === 'awaiting_approval';
+    const canDecide = p.status === 'awaiting_approval' || p.status === 'needs_review';
     const decideHtml = canDecide ? `
       <div class="decide">
         <select class="role"><option value="ap_executive">AP executive</option><option value="finance_manager">Finance manager</option></select>

@@ -17,7 +17,7 @@ Prometheus/Grafana, `eval/` and `datagen/` are left out on purpose.
 | 3 | `idempotent-reruns` | `main` (after stage 2 merged) | **done** |
 | 4 | `agents` | `main` (after stage 3 merged) | **built, not yet verified** (needs Docker) |
 | 5 | `safety-middleware` | `main` (after stage 4 merged) | **built, verified** (middleware stack + reconciler) |
-| 6 | `human-in-the-loop` | `safety-middleware` | todo |
+| 6 | `human-in-the-loop` | `main` (after stage 5 merged) | **built, not yet verified** (needs Docker + model key) |
 | 7 | `exports-and-quality` | `human-in-the-loop` | todo |
 | 8 | `react-and-tests` | `exports-and-quality` | todo |
 
@@ -162,13 +162,45 @@ classifies; code checks every form and decides every route."
 
 ---
 
-## Next stage: 5 `safety-middleware`
+## Stage 6: `human-in-the-loop`: an exception agent proposes, a person decides
+
+**Scope:** a pack routed `investigate` now goes to a resumable exception agent. It investigates with
+read-only tools, then proposes a fix and a supplier email; both writes are held until a person approves,
+edits or rejects. No exports / quality (stage 7), no web app (stage 8), no metrics / OTel.
+
+```
+process_pack ─► route investigate ─► investigate_pack ─► agent runs ─► stops at propose_fix + draft_supplier_email
+                                                                       (pack = awaiting_approval, rows in pending_actions)
+POST /packs/{id}/decisions ─► record_decisions (role rule in code) ─► resume_pack ─► agent continues from its Postgres checkpoint
+```
+
+| File | Change |
+|---|---|
+| `app/agents/tools/write_tools.py` (new) | `draft_supplier_email`, `propose_fix` (idempotent writes), `HITL_CONFIG`; ERP export is deliberately not a tool |
+| `app/agents/tools/read_tools.py` | `po_grn_lookup`, `supplier_history`, `similar_cases` (pgvector), `duplicate_search`; `EXCEPTION_READ_TOOLS` |
+| `app/agents/agents.py` | Postgres checkpointer, `build_exception_agent`, `run_exception_agent` (start / resume) |
+| `app/agents/prompts.py` | `EXCEPTION` prompt |
+| `app/services/pipeline.py` | `claim_pack`; `process_pack_step` sets `investigating` / `needs_review` / `waiting_for_invoice` instead of `awaiting_approval`; `investigate_step`, `resume_step`, `record_decisions`, `manual_decision`; reaper requeues `investigating` packs that hold no pending action |
+| `app/workers/tasks.py` | `investigate_pack`, `resume_pack`; `process_pack` queues `investigate_pack` |
+| `app/api/main.py` | `GET /packs`, `GET /packs/{id}`, `POST /packs/{id}/decisions`, `POST /packs/{id}/manual-decision`; the stage-1 `/shipments/{id}/decide` still works (also for `needs_review`) and supersedes held actions |
+| `app/ui/page.py` | Approve / Reject also shown for `needs_review` |
+| `app/db/session.py`, `requirements.txt`, `docker-compose.yml` | LangGraph checkpointer tables always created; `langgraph`, `langgraph-checkpoint-postgres`, `pgvector` added; Postgres image `pgvector/pgvector:pg16`; `ENABLE_PGVECTOR=1` |
+
+**Verify (Docker):** `make reset` (the `resolutions.embedding` column changes type) `&& make up && make demo`.
+PO-40002 should reach `awaiting_approval` with a proposal and pending actions (`GET /packs/{id}`);
+`ap_executive` approving an amount above Rs 500,000 → **403**, `finance_manager` → queued, pack becomes
+`approved`; PO-40010 still `auto_approve`.
+
+**Known limits:** if the `resume_pack` message is lost after a decision, the reaper requeues
+`investigate_pack`, which starts a new message on the same thread instead of resuming it.
+
+---
+
+## Next stage: 7 `exports-and-quality`
 
 Remember: `crossexam` → `docket-ai`, no OTel imports (drop any `metrics.*` calls the reference has),
 no GCP. Branch workflow: fetch, create the branch on the remote from `origin/main`, leave changes
-uncommitted for diff review. Stage 5 also sets `max_retries` back to 0 in `agents/llm.py`.
+uncommitted for diff review.
 
-Later stages (5-8) are described in the plan: `safety-middleware`,
-`human-in-the-loop` (tools, exception agent, `/packs/*/decisions`, pgvector), `exports-and-quality`,
-`react-and-tests` (`web/`, `app/ui/server.py` without the GCP token code, `tests/`). In every one,
-leave out the reference's `metrics.*` / tracing calls.
+Later stages: `exports-and-quality` (`/exports`, `/outbox`, `app/services/quality.py`), then `react-and-tests`
+(`web/`, `app/ui/server.py` without the GCP token code, `tests/`). Leave out the reference's `metrics.*` / tracing calls.

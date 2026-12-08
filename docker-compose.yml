@@ -14,7 +14,7 @@ x-app: &app
   environment:
     DATABASE_URL: postgresql+psycopg://docket-ai:docket-ai@postgres:5432/docket-ai
     REDIS_URL: redis://redis:6379/0
-    ENABLE_PGVECTOR: "0"
+    ENABLE_PGVECTOR: "1"
     LOCAL_STORAGE_DIR: /app/data/storage
     PYTHONPATH: /app
     CLAIM_LEASE_SECONDS: "180"  # a claim older than this is a dead worker's; the reaper takes the work back
@@ -27,7 +27,7 @@ x-app: &app
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: pgvector/pgvector:pg16
     environment:
       POSTGRES_USER: docket-ai
       POSTGRES_PASSWORD: docket-ai

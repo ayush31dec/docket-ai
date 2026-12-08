@@ -49,10 +49,7 @@ def init_db() -> None:
         if settings.enable_pgvector:
             conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     Base.metadata.create_all(engine)
-    try:
-        _init_checkpointer_tables()
-    except ModuleNotFoundError:  # langgraph arrives with the exception agent (stage 6)
-        pass
+    _init_checkpointer_tables()
 
 
 def _init_checkpointer_tables() -> None:

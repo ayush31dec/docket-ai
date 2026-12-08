@@ -8,6 +8,7 @@ without a broker):
     extract_step     one paper's text -> its form (extractor agent), checked by code, escalated once
     group_step       all papers of a batch -> shipments (plain code)
     process_pack_step  one shipment -> match engine -> supervisor explains if not auto_approve
+    investigate_step / resume_step  one 'investigate' shipment -> exception agent, held for a person's approval
 
 The model is called in four places, all in app/agents (vision, classify, extract, supervise).
 Everything else -- which reader to use, whether a form is valid, which papers belong together,
@@ -25,16 +26,18 @@ from __future__ import annotations
 import hashlib
 from datetime import UTC, datetime, timedelta
 
+from decimal import Decimal
+
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.agents.agents import classify, extract, supervise
+from app.agents.agents import classify, extract, run_exception_agent, supervise
 from app.agents.context import AgentContext
 from app.agents.vision import transcribe_page
 from app.config import settings
 from app.db.models import (TERMINAL_DOC_STATES, Batch, DocStatus, Document, Extraction, LLMCache, PackDocument,
-                           PackStatus, ShipmentPack)
+                           PackStatus, PendingAction, ReviewAction, ShipmentPack)
 from app.db.session import session_scope
 from app.ingestion.readers import read_document, render_page_png
 from app.ingestion.storage import get_storage, raw_path
@@ -113,6 +116,21 @@ def claim_document(doc_id: str, from_states: set[DocStatus], to_state: DocStatus
                        and_(Document.status == to_state, Document.claimed_at < stale)))
             .values(status=to_state, claimed_at=now())
             .returning(Document.id)
+        ).first()
+        return won is not None
+
+
+def claim_pack(pack_id: str, from_states: set[PackStatus], to_state: PackStatus) -> bool:
+    """Same idea as claim_document, for a shipment: one atomic UPDATE, with a lease."""
+    stale = now() - timedelta(seconds=settings.claim_lease_seconds)
+    with session_scope() as db:
+        won = db.execute(
+            update(ShipmentPack)
+            .where(ShipmentPack.id == pack_id,
+                   or_(ShipmentPack.status.in_(from_states),
+                       and_(ShipmentPack.status == to_state, ShipmentPack.claimed_at < stale)))
+            .values(status=to_state, claimed_at=now())
+            .returning(ShipmentPack.id)
         ).first()
         return won is not None
 
@@ -411,7 +429,8 @@ def stricter_route(code_route: str, agent_route: str) -> str:
 
 def process_pack_step(pack_id: str) -> str:
     """Match one shipment, ask the supervisor agent to decide it if it is not a clean auto_approve, and
-    save it to wait for a person. Returns the route.
+    save the route: auto_approved, investigating (the exception agent is next), needs_review or
+    waiting_for_invoice. Returns the route.
 
     Safe to run twice, in three short steps. 1: read the shipment and match it. 2: run the agent with
     NO row lock held (its tools read and the reconciler writes `pack_documents` and `keys` in their own
@@ -445,7 +464,10 @@ def process_pack_step(pack_id: str) -> str:
             finding = f"{code_finding} Agent: {decision.summary} (confidence {decision.confidence:.2f})"
         shipment.flags = sorted(set((shipment.flags or []) + ctx.flags))
 
-        shipment.status = PackStatus.auto_approved if route == "auto_approve" else PackStatus.awaiting_approval
+        # investigate -> the exception agent works on it next (investigate_pack task); wait -> no invoice yet;
+        # human_review -> a person decides with no agent proposal; auto_approve -> done.
+        shipment.status = {"auto_approve": PackStatus.auto_approved, "investigate": PackStatus.investigating,
+                           "wait": PackStatus.waiting_for_invoice}.get(route, PackStatus.needs_review)
         shipment.route = route
         shipment.match_result = {"issues": [{"code": i.code, "message": i.message} for i in result.issues],
                                  "debit_note_amount": str(result.debit_note_amount)}
@@ -454,6 +476,122 @@ def process_pack_step(pack_id: str) -> str:
         shipment.payable_amount = result.payable_amount
         shipment.finding = finding
         return route
+
+
+def thread_id_for(pack_id: str) -> str:
+    return f"pack-{pack_id}"
+
+
+def investigate_step(pack_id: str) -> str:
+    if not claim_pack(pack_id, {PackStatus.investigating}, PackStatus.investigating):
+        return "skip"
+    with session_scope() as s:
+        pack = s.get(ShipmentPack, pack_id)
+        ctx = AgentContext(agent="exception_resolver", batch_id=pack.batch_id, pack_id=pack.id)
+        thread_id = pack.agent_thread_id or thread_id_for(pack_id)
+        pack.agent_thread_id = thread_id
+    outcome = run_exception_agent(ctx, thread_id)
+    return _handle_agent_outcome(pack_id, outcome, ctx)
+
+
+def _handle_agent_outcome(pack_id: str, outcome: dict, ctx: AgentContext) -> str:
+    with session_scope() as s:
+        pack = s.get(ShipmentPack, pack_id)
+        pack.flags = sorted(set((pack.flags or []) + ctx.flags))
+        if "interrupt" in outcome:
+            s.execute(update(PendingAction).where(PendingAction.pack_id == pack_id,
+                                                  PendingAction.status == "pending").values(status="superseded"))
+            for i, req in enumerate(outcome["interrupt"]):
+                args = dict(req.get("args", {}))
+                if req["name"] == "propose_fix":
+                    pack.finding = args.get("finding") or pack.finding
+                    pack.proposal = args
+                    engine_pay = Decimal(str(pack.payable_amount or 0))
+                    if abs(Decimal(str(args.get("pay_amount", 0))) - engine_pay) > Decimal("1"):
+                        args["_warning"] = (f"Agent's pay amount differs from the match engine's "
+                                            f"({engine_pay}). Edit before approving.")
+                needs_manager = max(Decimal(str(pack.invoice_total or 0)),
+                                    Decimal(str(args.get("pay_amount", 0) or 0))) > settings.manager_approval_threshold_inr
+                s.add(PendingAction(pack_id=pack_id, position=i, tool_name=req["name"], args=args,
+                                    description=req.get("description", ""),
+                                    requires_role="finance_manager" if needs_manager else "ap_executive"))
+            pack.status = PackStatus.awaiting_approval
+            pack.claimed_at = None
+            return "awaiting_approval"
+        finding = outcome.get("finding")
+        if pack.status in (PackStatus.approved, PackStatus.rejected):
+            pack.claimed_at = None
+            return pack.status.value  # propose_fix ran after approval and set the outcome
+        pack.status = PackStatus.needs_review
+        pack.claimed_at = None
+        if finding is not None:
+            pack.finding = f"{finding.finding} Recommended: {finding.recommended_action}"
+        return "needs_review"
+
+
+def record_decisions(pack_id: str, decisions: list[dict], actor: str, role: str) -> dict:
+    """Validate a person's decisions on the pending actions and build the HITL resume
+    payload. Raises PermissionError / ValueError on invalid input."""
+    with session_scope() as s:
+        pack = s.get(ShipmentPack, pack_id)
+        if pack is None or pack.status != PackStatus.awaiting_approval:
+            raise ValueError("This pack is not waiting for approval.")
+        pending = s.scalars(select(PendingAction).where(PendingAction.pack_id == pack_id,
+                                                        PendingAction.status == "pending")
+                            .order_by(PendingAction.position)).all()
+        by_id = {d["action_id"]: d for d in decisions}
+        if set(by_id) != {p.id for p in pending}:
+            raise ValueError("Every pending action needs exactly one decision.")
+        hitl = []
+        for p in pending:
+            d = by_id[p.id]
+            if d["type"] in ("approve", "edit") and p.requires_role == "finance_manager" and role != "finance_manager":
+                raise PermissionError("Amounts above the approval limit need the finance manager.")
+            if d["type"] == "approve":
+                hitl.append({"type": "approve"})
+                p.status = "approved"
+            elif d["type"] == "edit":
+                args = {k: v for k, v in (d.get("args") or p.args).items() if not k.startswith("_")}
+                hitl.append({"type": "edit", "edited_action": {"name": p.tool_name, "args": args}})
+                p.status, p.args = "edited", args
+            elif d["type"] == "reject":
+                hitl.append({"type": "reject", "message": d.get("message") or "Rejected by reviewer."})
+                p.status = "rejected"
+            else:
+                raise ValueError(f"Unknown decision {d['type']}")
+            p.decided_by, p.decided_at = actor, now()
+            s.add(ReviewAction(pack_id=pack_id, actor=actor, role=role, action=f"{d['type']}:{p.tool_name}",
+                               detail={"args": d.get("args"), "message": d.get("message")}))
+        pack.status = PackStatus.investigating
+        pack.claimed_at = None
+        return {"decisions": hitl}
+
+
+def resume_step(pack_id: str, resume: dict) -> str:
+    if not claim_pack(pack_id, {PackStatus.investigating}, PackStatus.investigating):
+        return "skip"
+    with session_scope() as s:
+        pack = s.get(ShipmentPack, pack_id)
+        ctx = AgentContext(agent="exception_resolver", batch_id=pack.batch_id, pack_id=pack.id)
+        thread_id = pack.agent_thread_id
+    outcome = run_exception_agent(ctx, thread_id, resume=resume)
+    return _handle_agent_outcome(pack_id, outcome, ctx)
+
+
+def manual_decision(pack_id: str, decision: str, actor: str, role: str, comment: str = "") -> None:
+    """For packs in needs_review (no agent proposal): a person approves or rejects directly."""
+    with session_scope() as s:
+        pack = s.get(ShipmentPack, pack_id)
+        if pack.status not in (PackStatus.needs_review, PackStatus.awaiting_approval, PackStatus.waiting_for_invoice):
+            raise ValueError(f"Pack is {pack.status.value}; nothing to decide.")
+        if decision == "approve" and Decimal(str(pack.invoice_total or 0)) > settings.manager_approval_threshold_inr \
+                and role != "finance_manager":
+            raise PermissionError("Amounts above the approval limit need the finance manager.")
+        pack.status = PackStatus.approved if decision == "approve" else PackStatus.rejected
+        s.execute(update(PendingAction).where(PendingAction.pack_id == pack_id, PendingAction.status == "pending")
+                  .values(status="superseded"))
+        s.add(ReviewAction(pack_id=pack_id, actor=actor, role=role, action=f"manual_{decision}",
+                           detail={"comment": comment}))
 
 
 # ============================================================================ housekeeping
@@ -465,12 +603,15 @@ def reap_stale() -> dict[str, list[str]]:
       classify  files whose pages are read but whose classifier died or was never queued
       extract   papers that are ready but whose extractor died or was never queued
       process   shipments still 'open' (their worker died or the message was lost)
+      investigate  shipments the exception agent was working on when its worker died (not the ones
+                waiting for a person: those hold a pending action)
       finish    batches whose files are all done but nobody queued the grouping step
 
     Re-running is safe: claim_document lets only one worker take each file, and cached model answers
     make a second read free."""
     stale = now() - timedelta(seconds=settings.claim_lease_seconds)
-    out: dict[str, list[str]] = {"read": [], "classify": [], "extract": [], "process": [], "finish": []}
+    out: dict[str, list[str]] = {"read": [], "classify": [], "extract": [], "process": [], "investigate": [],
+                                 "finish": []}
     # (state a worker died in) -> (state to give back, what to queue), then (waiting state, what to queue)
     died_in = {DocStatus.reading: (DocStatus.queued, "read"), DocStatus.classifying: (DocStatus.read, "classify"),
                DocStatus.extracting: (DocStatus.ready, "extract")}
@@ -488,6 +629,10 @@ def reap_stale() -> dict[str, list[str]]:
             out[stage] += [i for i in lost if i not in out[stage]]
         out["process"] = list(db.scalars(select(ShipmentPack.id).where(
             ShipmentPack.status == PackStatus.open, ShipmentPack.updated_at < stale)).all())
+        waiting = select(PendingAction.pack_id).where(PendingAction.status == "pending")
+        out["investigate"] = list(db.scalars(select(ShipmentPack.id).where(
+            ShipmentPack.status == PackStatus.investigating, ShipmentPack.updated_at < stale,
+            ShipmentPack.id.not_in(waiting))).all())
         out["finish"] = list(db.scalars(select(Batch.id).where(
             Batch.status == "processing", Batch.created_at < stale)).all())
     return out
