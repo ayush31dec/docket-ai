@@ -44,7 +44,7 @@ from app.rules.normalize import norm_po
 from app.rules.validation import validate
 from app.schemas import DocType
 from app.services.grouping import group_documents
-from app.services.packs import build_snapshot
+from app.services.packs import build_snapshot, pack_documents
 
 log = get_logger(__name__)
 
@@ -250,6 +250,7 @@ def classify_step(doc_id: str) -> list[str]:
     other = DocType.other.value
     with session_scope() as db:
         doc = db.get(Document, doc_id)
+        doc.flags = sorted(set(doc.flags or []) | set(ctx.flags))  # raised by the safety middleware
         if len(segments) == 1:
             doc.doc_type = segments[0]["doc_type"]
             if doc.doc_type == other:
@@ -315,6 +316,7 @@ def extract_step(doc_id: str) -> None:
     with session_scope() as db:
         doc = db.get(Document, doc_id)
         _save_extraction(db, doc, kind, best["data"], confidence, best["model"], escalated, issues)
+        doc.flags = sorted(set(doc.flags or []) | set(ctx.flags))  # raised by the safety middleware
         doc.status = DocStatus.extracted
 
 
@@ -348,9 +350,18 @@ def group_step(batch_id: str) -> list[str]:
                                "document_id": doc.id, "confidence": ex.confidence})
         pack_ids = []
         for members in group_documents(papers):
+            strong_keys = set().union(*(m["strong"] for m in members))
+            weak_keys = set().union(*(m["weak"] for m in members))
+            anchored = any(m["kind"] in ("invoice", "packing_list", "eway_bill") for m in members)
+            if not strong_keys and not anchored:
+                # An orphan: nothing links it to a shipment for certain. It stays out of every pack, and
+                # the reconciler agent may link it later (link_documents checks the evidence).
+                log.info("orphan_left_unlinked", documents=[m["document_id"] for m in members])
+                continue
             invoice = next((m["form"] for m in members if m["kind"] == "invoice"), {})
             pack = ShipmentPack(batch_id=batch_id, po_number=norm_po(invoice.get("po_number", "")) or None,
-                                priority=batch.priority, status=PackStatus.open)
+                                priority=batch.priority, status=PackStatus.open,
+                                keys=sorted(strong_keys | weak_keys))
             db.add(pack)
             db.flush()
             for document_id in dict.fromkeys(m["document_id"] for m in members):
@@ -358,6 +369,31 @@ def group_step(batch_id: str) -> list[str]:
             pack_ids.append(pack.id)
         batch.status, batch.grouped_at = "grouped", now()
         return pack_ids
+
+
+def link_documents(pack_id: str, document_ids: list[str]) -> list[str]:
+    """Link the papers the reconciler agent proposed, but only those that really share an identifier
+    with the pack and are not in another pack already. The agent proposes; code verifies.
+    Returns the ids that were linked."""
+    from app.services.grouping import doc_keys
+
+    linked: list[str] = []
+    with session_scope() as db:
+        pack = db.get(ShipmentPack, pack_id)
+        keys = set(pack.keys or [])
+        for document_id in dict.fromkeys(document_ids):
+            ex = db.scalars(select(Extraction).where(Extraction.document_id == document_id)).first()
+            taken = db.scalars(select(PackDocument).where(PackDocument.document_id == document_id)).first()
+            if ex is None or taken is not None:
+                continue
+            strong, weak = doc_keys(ex.doc_type, ex.data)
+            if (strong | weak) & keys:
+                db.add(PackDocument(pack_id=pack_id, document_id=document_id, linked_by="agent"))
+                keys |= strong | weak
+                linked.append(document_id)
+        pack.keys = sorted(keys)
+    log.info("reconciler_linked", pack_id=pack_id, linked=linked, proposed=document_ids)
+    return linked
 
 
 # ============================================================================ match
@@ -374,24 +410,40 @@ def stricter_route(code_route: str, agent_route: str) -> str:
 
 
 def process_pack_step(pack_id: str) -> str:
-    """Match one shipment, ask the supervisor agent to explain it if it is not a clean auto_approve, and
+    """Match one shipment, ask the supervisor agent to decide it if it is not a clean auto_approve, and
     save it to wait for a person. Returns the route.
 
-    Safe to run twice: the shipment row is locked for the whole job, and a second run that waits on
-    the lock finds the shipment no longer 'open' and stops."""
+    Safe to run twice, in three short steps. 1: read the shipment and match it. 2: run the agent with
+    NO row lock held (its tools read and the reconciler writes `pack_documents` and `keys` in their own
+    sessions, which a lock would block). 3: lock the row, and save only if it is still 'open', so a
+    second run that got this far finds it already saved and stops."""
+    with session_scope() as db:
+        shipment = db.get(ShipmentPack, pack_id)
+        if shipment.status != PackStatus.open:
+            log.info("pack_already_processed")
+            return "skip"
+        result = run_match(build_snapshot(db, shipment))
+        batch_id = shipment.batch_id
+    decision, ctx = None, AgentContext(agent="supervisor", batch_id=batch_id, pack_id=pack_id)
+    if result.route != "auto_approve":
+        decision = supervise(ctx)
+
     with session_scope() as db:
         shipment = db.scalars(select(ShipmentPack).where(ShipmentPack.id == pack_id).with_for_update()).one()
         if shipment.status != PackStatus.open:
             log.info("pack_already_processed")
             return "skip"
-        result = run_match(build_snapshot(db, shipment))
+        if decision is not None:  # the reconciler may have linked papers: match again before deciding
+            result = run_match(build_snapshot(db, shipment))
         code_finding = "; ".join(i.message for i in result.issues) or "No issue found."
         route, finding = result.route, code_finding
-        if result.route != "auto_approve":
-            decision = supervise(shipment.po_number, result.route, result.issue_codes, code_finding,
-                                 result.invoice_total, result.payable_amount, result.debit_note_amount)
+        if decision is not None:
             route = stricter_route(result.route, decision.route)
+            paper_flags = {f for d, _ in pack_documents(db, pack_id) for f in d.flags or []}
+            if "possible_injection" in (set(ctx.flags) | paper_flags):
+                route = "human_review"  # text in a paper tried to instruct the AI: a person looks
             finding = f"{code_finding} Agent: {decision.summary} (confidence {decision.confidence:.2f})"
+        shipment.flags = sorted(set((shipment.flags or []) + ctx.flags))
 
         shipment.status = PackStatus.auto_approved if route == "auto_approve" else PackStatus.awaiting_approval
         shipment.route = route

@@ -5,15 +5,18 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import time
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.agents import prompts
 from app.agents.context import AgentContext
 from app.agents.llm import get_chat_model, model_name
+from app.agents.middleware.custom import _usage, record_llm_call
 from app.config import settings
 from app.db.models import LLMCache
 from app.db.session import session_scope
+
 
 def transcribe_page(png: bytes, *, file_hash: str, page_index: int, ctx: AgentContext) -> str:
     model = get_chat_model("vision")
@@ -36,7 +39,15 @@ def transcribe_page(png: bytes, *, file_hash: str, page_index: int, ctx: AgentCo
         from app.workers.ratelimit import acquire
 
         acquire()
-    response = model.invoke(messages, config=ctx.run_config(["vision"]))
+    # A bare model call has no agent around it, so it writes its own cost-ledger row.
+    started = time.perf_counter()
+    try:
+        response = model.invoke(messages, config=ctx.run_config(["vision"]))
+    except Exception:
+        record_llm_call(ctx, name, 0, 0, int((time.perf_counter() - started) * 1000), ok=False)
+        raise
+    tin, tout = _usage(response)
+    record_llm_call(ctx, name, tin, tout, int((time.perf_counter() - started) * 1000), ok=True)
     text = response.content if isinstance(response.content, str) else "".join(
         b.get("text", "") for b in response.content if isinstance(b, dict))
     with session_scope() as s:

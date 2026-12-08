@@ -1,7 +1,8 @@
-"""Read-only tools the classifier and the extractors may call. They only query; none can change data.
+"""Read-only tools the agents may call. They only query; none can change data.
 
-Stage 4 has just these six. The reconciler / exception-agent tools (find_related_docs, match_engine,
-po_grn_lookup, similar_cases, ...) arrive in stage 6.
+The classifier and extractors use the first six; the reconciler (stage 5) adds pack_overview,
+find_related_docs, match_engine and tolerance_rules. The exception-agent tools (po_grn_lookup,
+similar_cases, ...) arrive in stage 6.
 """
 
 from __future__ import annotations
@@ -12,8 +13,10 @@ from langchain.tools import ToolRuntime, tool
 from sqlalchemy import func, select
 
 from app.agents.context import AgentContext
-from app.db.models import Document, Product, Supplier
+from app.config import settings
+from app.db.models import Document, Extraction, PackDocument, Product, ShipmentPack, Supplier
 from app.db.session import session_scope
+from app.rules.match_engine import run_match
 from app.rules.normalize import gstin_is_valid
 from app.schemas import DocType
 
@@ -109,5 +112,75 @@ def unit_convert(quantity: float, from_unit: str, to_unit: str, sku: str) -> str
         return _j({"quantity": round(cartons * float(per_carton[t]), 3), "unit": t})
 
 
+# ---------------------------------------------------------------- reconciler tools
+@tool
+def find_related_docs(runtime: ToolRuntime[AgentContext]) -> str:
+    """Documents NOT yet in any pack that may belong to the current pack because they share
+    an identifier with it (invoice number, e-way bill, batch, vehicle). Candidates only:
+    the vehicle alone is weak evidence, because one lorry carries many shipments."""
+    from app.services.grouping import doc_keys
+
+    with session_scope() as s:
+        pack = s.get(ShipmentPack, runtime.context.pack_id)
+        keys = set(pack.keys or [])
+        linked = select(PackDocument.document_id)
+        candidates = s.execute(
+            select(Document, Extraction).join(Extraction, Extraction.document_id == Document.id)
+            .where(Document.id.not_in(linked), Document.batch_id == pack.batch_id)
+        ).all()
+        out = []
+        for doc, ext in candidates:
+            strong, weak = doc_keys(ext.doc_type, ext.data)
+            shared = sorted((strong | weak) & keys)
+            if shared:
+                out.append({"document_id": doc.id, "doc_type": ext.doc_type, "filename": doc.filename,
+                            "shared_identifiers": shared,
+                            "summary": {k: v for k, v in list(ext.data.items())[:8]}})
+        return _j(out[:15]) if out else "No unlinked candidate documents."
+
+
+@tool
+def match_engine(runtime: ToolRuntime[AgentContext]) -> str:
+    """Run the deterministic match engine on the current pack: quantities, prices, tax,
+    e-way bill, vehicle, quality certificates and duplicates. Never recalculate yourself."""
+    from app.services.packs import build_snapshot
+
+    with session_scope() as s:
+        pack = s.get(ShipmentPack, runtime.context.pack_id)
+        result = run_match(build_snapshot(s, pack))
+        return _j(result.to_json())
+
+
+@tool
+def tolerance_rules(supplier_gstin: str) -> str:
+    """Agreed price and quantity tolerances for a supplier."""
+    with session_scope() as s:
+        sup = s.scalars(select(Supplier).where(Supplier.gstin == supplier_gstin.strip().upper())).first()
+        return _j({
+            "price_tolerance_pct": sup.price_tolerance_pct if sup and sup.price_tolerance_pct is not None
+            else settings.default_price_tolerance_pct,
+            "qty_tolerance_pct": sup.qty_tolerance_pct if sup and sup.qty_tolerance_pct is not None
+            else settings.default_qty_tolerance_pct,
+            "min_shelf_life_days": settings.min_shelf_life_days,
+            "eway_value_tolerance_pct": settings.eway_value_tolerance_pct,
+        })
+
+
+@tool
+def pack_overview(runtime: ToolRuntime[AgentContext]) -> str:
+    """Every document in the current pack with its extracted fields."""
+    from app.services.packs import pack_documents
+
+    with session_scope() as s:
+        pack = s.get(ShipmentPack, runtime.context.pack_id)
+        docs = [{"document_id": d.id, "filename": d.filename, "doc_type": e.doc_type if e else None,
+                 "duplicate_of": d.duplicate_of, "flags": d.flags,
+                 "fields": {k: v for k, v in (e.data if e else {}).items() if k not in ("uncertain_fields",)}}
+                for d, e in pack_documents(s, pack.id)]
+        return _j({"pack_id": pack.id, "po_number": pack.po_number, "supplier_gstin": pack.supplier_gstin,
+                   "documents": docs})
+
+
 CLASSIFIER_TOOLS = [page_text, page_image, doc_type_catalog]
 EXTRACTOR_TOOLS = [hsn_lookup, gstin_check, unit_convert]
+RECONCILER_TOOLS = [pack_overview, find_related_docs, match_engine, tolerance_rules]
