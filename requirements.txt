@@ -33,3 +33,5 @@ httpx==0.28.1
 # Logs and Flower
 structlog==26.1.0
 flower==2.2.0
+
+pytest==8.3.4

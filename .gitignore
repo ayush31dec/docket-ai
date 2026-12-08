@@ -8,3 +8,5 @@ ladder/results.jsonl
 .terraform/
 infra/
 STAGES.md
+web/node_modules/
+web/dist/

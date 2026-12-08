@@ -24,6 +24,7 @@ Every step is safe to run twice (stage 3):
 from __future__ import annotations
 
 import hashlib
+import uuid
 from datetime import UTC, datetime, timedelta
 
 from decimal import Decimal
@@ -36,14 +37,14 @@ from app.agents.agents import classify, extract, run_exception_agent, supervise
 from app.agents.context import AgentContext
 from app.agents.vision import transcribe_page
 from app.config import settings
-from app.db.models import (TERMINAL_DOC_STATES, Batch, DocStatus, Document, Extraction, LLMCache, PackDocument,
+from app.db.models import (TERMINAL_DOC_STATES, Batch, DocStatus, Document, ExportRecord, Extraction, LLMCache, PackDocument,
                            PackStatus, PendingAction, ReviewAction, ShipmentPack)
 from app.db.session import session_scope
 from app.ingestion.readers import read_document, render_page_png
 from app.ingestion.storage import get_storage, raw_path
 from app.observability.logging import bind, get_logger
 from app.rules.match_engine import run_match
-from app.rules.normalize import norm_po
+from app.rules.normalize import norm_invoice_no, norm_po
 from app.rules.validation import validate
 from app.schemas import DocType
 from app.services.grouping import group_documents
@@ -592,6 +593,36 @@ def manual_decision(pack_id: str, decision: str, actor: str, role: str, comment:
                   .values(status="superseded"))
         s.add(ReviewAction(pack_id=pack_id, actor=actor, role=role, action=f"manual_{decision}",
                            detail={"comment": comment}))
+
+
+# ============================================================================ export (code only, never an agent)
+def export_approved(actor: str) -> dict:
+    """Record approved invoices as exported (rows in export_records, nothing leaves the system).
+    Each invoice can only ever be exported once (unique invoice key), so re-running is harmless."""
+    export_id = str(uuid.uuid4())
+    exported: list[dict] = []
+    with session_scope() as s:
+        packs = s.scalars(select(ShipmentPack).where(
+            ShipmentPack.status.in_([PackStatus.approved, PackStatus.auto_approved]))).all()
+        for pack in packs:
+            exported_any = False
+            for doc, ext in pack_documents(s, pack.id):
+                if ext is None or ext.doc_type != "invoice" or doc.duplicate_of:
+                    continue
+                key = f"{(ext.data.get('supplier_gstin') or '').upper()}:{norm_invoice_no(ext.data.get('invoice_number', ''))}"
+                if s.scalars(select(ExportRecord).where(ExportRecord.invoice_key == key)).first():
+                    continue
+                amount = pack.payable_amount if pack.payable_amount is not None else Decimal(str(ext.data.get("total", 0)))
+                s.add(ExportRecord(invoice_key=key, pack_id=pack.id, export_id=export_id, amount=amount,
+                                   exported_by=actor))
+                exported.append({"invoice_key": key, "po_number": pack.po_number, "pay_amount": str(amount),
+                                 "pack_id": pack.id})
+                exported_any = True
+            if exported_any:
+                pack.status = PackStatus.exported
+                s.add(ReviewAction(pack_id=pack.id, actor=actor, role="system", action="export",
+                                   detail={"export_id": export_id}))
+    return {"export_id": export_id, "exported": len(exported), "invoices": exported}
 
 
 # ============================================================================ housekeeping

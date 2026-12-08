@@ -1,0 +1,17 @@
+# The web screen: build the React app, then serve it (and forward /api/* to the API) with app/ui/server.py.
+FROM node:22-slim AS build
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ .
+RUN npm run build
+
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /srv
+RUN pip install --no-cache-dir starlette==0.50.0 httpx==0.28.1 "uvicorn[standard]==0.54.0"
+COPY app/ui/__init__.py app/ui/server.py ./app/ui/
+COPY app/__init__.py ./app/
+COPY --from=build /web/dist ./web/dist
+ENV WEB_DIST=/srv/web/dist
+CMD ["uvicorn", "app.ui.server:app", "--host", "0.0.0.0", "--port", "8080"]

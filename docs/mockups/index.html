@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Docket AI - mockup (static, not the real app)</title>
+<style>/* Palette: warm espresso sidebar, cream page, one muted copper accent; status colours are earthy and desaturated. */
+:root {
+  --navy: #2b2622; --navy-2: #3a332d; --on-navy: #ddd3c7; --on-navy-dim: #a89c8d;
+  --page: #f6f2ec; --card: #fffdfa; --line: #e4dccf; --line-soft: #efe9de;
+  --ink: #2a241f; --ink-2: #5a5047; --ink-3: #8a7f73;
+  --accent: #a0613a; --accent-dark: #854d2b; --accent-soft: #f3e7dc;
+  --ok: #4d6b3c; --ok-bg: #e8eedd; --warn: #8a6317; --warn-bg: #f5ead0;
+  --bad: #9a3a30; --bad-bg: #f6e0db; --info: #5b5a7a; --info-bg: #e8e6ef; --mute: #5a5047; --mute-bg: #eee8de;
+}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;font:14px/1.5 "Segoe UI",system-ui,sans-serif;color:var(--ink);background:var(--page)}
+.shell{display:flex;min-height:100vh}
+aside{width:228px;background:var(--navy);color:var(--on-navy);padding:20px 16px;display:flex;flex-direction:column;position:sticky;top:0;height:100vh}
+.brand{font-weight:600;font-size:17px;letter-spacing:.02em;margin-bottom:26px;color:#fff}
+nav a{display:flex;justify-content:space-between;padding:8px 12px;border-radius:6px;color:var(--on-navy);text-decoration:none;margin-bottom:2px}
+nav a:hover{background:var(--navy-2)}
+nav a.active{background:var(--navy-2);color:#fff;font-weight:600;box-shadow:inset 3px 0 0 #d9a67f}
+.badge{background:#b5533f;color:#fff;border-radius:10px;padding:0 7px;font-size:12px}
+.grow{flex:1}
+.lbl{display:block;font-size:12px;color:var(--ink-3);margin-bottom:4px}
+aside .lbl{color:var(--on-navy-dim)}
+input[type=text],input:not([type]),select{width:100%;padding:7px 9px;border:1px solid var(--line);border-radius:6px;margin-bottom:12px;font:inherit;color:var(--ink);background:#fff}
+aside input,aside select{border-color:#51473d;background:var(--navy-2);color:#fff}
+.icons{display:flex;gap:8px}
+.icons a{display:flex;align-items:center;gap:6px;border:1px solid #51473d;border-radius:6px;padding:5px 9px;color:var(--on-navy);text-decoration:none;font-size:12px}
+.icons a:hover{background:var(--navy-2);color:#fff}
+.icons svg{width:16px;height:16px;fill:currentColor}
+main{flex:1;min-width:0;padding:30px 38px;max-width:1040px}
+h1{margin:0 0 4px;font-size:22px;font-weight:600;color:var(--navy)}
+.sub{color:var(--ink-3);margin:0 0 22px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px 18px;margin-bottom:16px;box-shadow:0 1px 2px rgba(60,40,20,.05)}
+.drop{border:1.5px dashed #d3b79f;background:var(--accent-soft);border-radius:8px;padding:34px;text-align:center;color:var(--accent-dark);margin-bottom:12px;cursor:pointer}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--line-soft)}
+th{font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:.05em;font-weight:600}
+tr.sel td{background:var(--accent-soft)}
+.click{cursor:pointer}.click:hover td{background:#faf6f0}
+.tag{display:inline-block;border-radius:4px;padding:1px 8px;font-size:12px;font-weight:600}
+.g{background:var(--ok-bg);color:var(--ok)}.y{background:var(--warn-bg);color:var(--warn)}.r{background:var(--bad-bg);color:var(--bad)}
+.b{background:var(--info-bg);color:var(--info)}.n{background:var(--mute-bg);color:var(--mute)}
+button{background:var(--accent);color:#fff;border:0;border-radius:6px;padding:7px 16px;font:inherit;font-size:13px;font-weight:600;cursor:pointer}
+button:hover{background:var(--accent-dark)}
+button.rej{background:#fff;color:var(--bad);border:1px solid #dcaaa2}button.rej:hover{background:var(--bad-bg)}
+button:disabled{opacity:.5;cursor:default}
+.radio{display:flex;gap:10px;margin:8px 0 14px}
+.radio label{border:1px solid var(--line);border-radius:8px;padding:8px 12px;background:#fff;flex:1;cursor:pointer}
+.radio label.on{border-color:var(--accent);background:var(--accent-soft)}
+.radio input{margin-right:6px;accent-color:var(--accent)}
+.radio small{display:block;color:var(--ink-3)}
+.ok{color:var(--ok);margin-top:10px}.err{color:var(--bad);margin-top:10px}.muted{color:var(--ink-3)}
+a{color:var(--accent)}
+.quote{background:#f8f4ed;border-left:3px solid #cbb9a4;padding:8px 12px;margin:8px 0;color:var(--ink-2);white-space:pre-wrap}
+.pre{white-space:pre-wrap}
+.filters{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px}
+.chip{background:#fff;color:var(--ink-2);border:1px solid var(--line);border-radius:14px;padding:3px 12px}
+.chip:hover{background:var(--mute-bg)}
+.chip.on{background:var(--accent-soft);color:var(--accent-dark);border-color:#d3b79f}
+
+.page{display:none}.page.on{display:block}nav a.on{background:var(--navy-2);color:#fff;font-weight:600;box-shadow:inset 3px 0 0 #d9a67f}.sp{flex:1}.note{background:var(--warn-bg);padding:8px 12px;border-radius:8px;margin-bottom:18px;font-size:12px;color:var(--warn)}body{display:flex}
+</style></head><body>
+<aside>
+  <div class="brand">&#9670; Docket AI</div>
+  <nav>
+    <a data-p="upload" class="on">Upload</a><a data-p="batches">Batches</a>
+    <a data-p="review">Review <span class="badge">2</span></a><a data-p="export">Export</a>
+  </nav>
+  <div class="sp"></div>
+  <div class="lbl">Your name</div>
+  <input type="text" value="Ayush">
+  <div class="lbl">Acting as</div>
+  <select><option>Finance manager</option><option>AP executive</option></select>
+  <div class="icons">
+    <a href="https://github.com/ayush31dec/docket-ai" target="_blank" title="GitHub repo"><svg viewBox="0 0 16 16"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38v-1.33c-2.23.48-2.7-1.07-2.7-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.06-.49.06-.49.8.06 1.23.83 1.23.83.72 1.22 1.88.87 2.33.66.07-.52.28-.87.5-1.07-1.78-.2-3.65-.89-3.65-3.95 0-.87.31-1.59.83-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>GitHub</a>
+    <a href="https://github.com/ayush31dec/docket-ai#readme" target="_blank" title="README"><svg viewBox="0 0 16 16"><path d="M2 2.5A1.5 1.5 0 0 1 3.5 1H13v11.5H4a1 1 0 0 0 0 2h9V15H4a2.5 2.5 0 0 1-2-2.5zM4 11h8V2H3.5a.5.5 0 0 0-.5.5V11.1A2.5 2.5 0 0 1 4 11z"/></svg>README</a>
+  </div>
+</aside>
+<main>
+<div class="note">Static mockup for review. Click the sidebar items to see each page. The sidebar (with the GitHub and README icons) is identical on every page.</div>
+
+<section class="page on" id="upload">
+  <h1>Upload papers</h1><p class="sub">Drop invoices, POs and goods receipts. Each paper is read, checked and matched.</p>
+  <div class="card">
+    <div class="drop">Drop files here &nbsp;or&nbsp; <b>Browse</b></div>
+    <div class="lbl">3 files ready: inv_1.pdf, po_1.json, grn_1.pdf</div>
+    <div class="lbl" style="margin-top:12px">How fast?</div>
+    <div class="radio">
+      <label class="on"><b>&#9679; Normal</b><small>Default</small></label>
+      <label><b>&#9675; Urgent</b><small>Jumps the queue</small></label>
+      <label><b>&#9675; Bulk</b><small>Runs when workers are idle</small></label>
+    </div>
+    <button>Upload and process</button>
+    <div class="ok">&#10004; 9 new, 2 already seen. <a href="#" data-go="batches">View this batch &rarr;</a></div>
+  </div>
+</section>
+
+<section class="page" id="batches">
+  <h1>Batches</h1><p class="sub">Refreshes every 5 seconds. Click a batch to see its shipments.</p>
+  <div class="card"><table>
+    <tr><th>Name</th><th>Status</th><th>Priority</th><th>Created by</th><th>Papers</th><th>Created</th></tr>
+    <tr class="sel"><td>demo-1</td><td><span class="tag g">grouped</span></td><td><span class="tag n">normal</span></td><td>Ayush</td><td>9</td><td>10:02</td></tr>
+    <tr><td>rush-2</td><td><span class="tag b">processing</span></td><td><span class="tag r">urgent</span></td><td>Riya</td><td>3</td><td>10:15</td></tr>
+    <tr><td>month-end</td><td><span class="tag g">grouped</span></td><td><span class="tag n">bulk</span></td><td>Ayush</td><td>120</td><td>09:40</td></tr>
+  </table></div>
+  <div class="card"><b>Shipments in demo-1</b><table style="margin-top:8px">
+    <tr><th>PO</th><th>Status</th><th>Route</th><th>Pay</th><th>Debit note</th><th></th></tr>
+    <tr><td>PO-40002</td><td><span class="tag y">awaiting approval</span></td><td><span class="tag r">investigate</span></td><td>678,300.00</td><td>21,710.85</td><td><a href="#" data-go="review">Review &rarr;</a></td></tr>
+    <tr><td>PO-40010</td><td><span class="tag g">auto approved</span></td><td><span class="tag g">auto_approve</span></td><td>120,000.00</td><td>0.00</td><td></td></tr>
+  </table></div>
+</section>
+
+<section class="page" id="review">
+  <h1>Review queue</h1><p class="sub">Packs the agents could not settle alone. You decide.</p>
+  <div style="margin-bottom:14px"><span class="tag b">Waiting &#10003;</span> <span class="tag n">Investigating</span> <span class="tag n">Approved</span> <span class="tag n">Rejected</span></div>
+  <div class="card">
+    <b>PO-40002</b> &middot; Supplier X &nbsp; <span class="tag r">investigate</span> &nbsp; Pay <b>678,300.00</b> &middot; Debit note 21,710.85
+    <p><b>Finding:</b> The invoice unit price is above the PO price for 2 lines.</p>
+    <div class="lbl">Proposed fix</div><div class="quote">Change unit price on line 2 to 410.00 and raise a debit note.</div>
+    <div class="lbl">Drafted supplier email (not sent until approved)</div><div class="quote">Hello, invoice 7712 bills 450.00 per unit but PO-40002 says 410.00 ...</div>
+    <button>Approve</button> <button class="rej">Reject</button>
+    <div class="err">403: an AP executive cannot approve above Rs 500,000. Ask a finance manager.</div>
+  </div>
+  <div class="card"><b>PO-40021</b> &middot; Supplier Y &nbsp; <span class="tag y">needs review</span> &nbsp; Pay <b>45,200.00</b><p>Finding: goods receipt is short by 4 units.</p><button>Approve</button> <button class="rej">Reject</button></div>
+</section>
+
+<section class="page" id="export">
+  <h1>Export to ERP</h1><p class="sub">Records each approved invoice as exported, once. Nothing is sent anywhere.</p>
+  <div class="card"><button>Export approved</button><div class="ok">&#10004; Exported 3 invoice(s).</div></div>
+  <div class="card"><b>Drafted supplier emails</b> <span class="lbl">(written by the agent, never sent)</span>
+    <table style="margin-top:8px"><tr><th>Pack</th><th>To</th><th>Subject</th><th>Body</th><th>Status</th></tr>
+    <tr><td>a1b2c3d4</td><td>ap@supplier-x.com</td><td>Price mismatch PO-40002</td><td>Hello, invoice 7712 ...</td><td><span class="tag y">draft</span></td></tr></table></div>
+</section>
+</main>
+<script>
+const show=p=>{document.querySelectorAll('.page').forEach(s=>s.classList.toggle('on',s.id===p));document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('on',a.dataset.p===p))};
+document.querySelectorAll('nav a').forEach(a=>a.onclick=()=>show(a.dataset.p));
+document.querySelectorAll('[data-go]').forEach(a=>a.onclick=e=>{e.preventDefault();show(a.dataset.go)});
+</script></body></html>

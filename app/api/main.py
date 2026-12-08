@@ -19,14 +19,15 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
 import redis
 from pydantic import BaseModel
-from sqlalchemy import select, text, update
+from sqlalchemy import func, select, text, update
 
 from app.config import settings
-from app.db.models import Batch, PackStatus, PendingAction, ReviewAction, ShipmentPack
+from app.db.models import Batch, Document, EmailOutbox, PackStatus, PendingAction, Priority, ReviewAction, ShipmentPack
 from app.db.session import session_scope
 from app.observability.logging import configure_logging, get_logger
 from app.services import pipeline
 from app.services.pipeline import ingest_file
+from app.services.quality import quality_snapshot
 from app.ui.page import PAGE
 from app.workers.celery_app import queue_for
 from app.workers.tasks import enqueue_document, resume_pack
@@ -60,10 +61,14 @@ def readyz() -> dict:
 
 
 @app.post("/batches")
-async def create_batch(files: list[UploadFile] = File(...), name: str = "") -> dict:
+async def create_batch(files: list[UploadFile] = File(...), name: str = "",
+                       priority: Priority = Priority.normal, username: str = "") -> dict:
+    """priority: urgent | normal | bulk (picks the queue). username: who uploaded, shown as 'Created by'."""
     uploads = [(f.filename or "upload.bin", await f.read()) for f in files]
+    created_by = username.strip() or "unknown"
     with session_scope() as db:
-        batch = Batch(name=name or f"Upload ({len(uploads)} file(s))", status="processing", created_by="recording")
+        batch = Batch(name=name or f"Upload ({len(uploads)} file(s))", status="processing",
+                      priority=priority, created_by=created_by)
         db.add(batch)
         db.flush()
         accepted: list[str] = []
@@ -79,8 +84,9 @@ async def create_batch(files: list[UploadFile] = File(...), name: str = "") -> d
         db.commit()
         batch_id = batch.id
     for doc_id in accepted:
-        enqueue_document(doc_id)
-    log.info("batch_uploaded", batch_id=batch_id, accepted=len(accepted), duplicates=len(duplicates))
+        enqueue_document(doc_id, priority.value)
+    log.info("batch_uploaded", batch_id=batch_id, accepted=len(accepted), duplicates=len(duplicates),
+             priority=priority.value, username=created_by)
     return {"batch_id": batch_id, "accepted": len(accepted), "duplicate_files": duplicates}
 
 
@@ -88,7 +94,10 @@ async def create_batch(files: list[UploadFile] = File(...), name: str = "") -> d
 def list_batches() -> list[dict]:
     with session_scope() as db:
         rows = db.scalars(select(Batch).order_by(Batch.created_at.desc())).all()
-        return [{"id": b.id, "name": b.name, "status": b.status, "created_at": b.created_at.isoformat()} for b in rows]
+        papers = dict(db.execute(select(Document.batch_id, func.count()).where(Document.parent_id.is_(None)).group_by(Document.batch_id)).all())
+        return [{"id": b.id, "name": b.name, "status": b.status, "priority": b.priority.value,
+                 "created_by": b.created_by, "papers": papers.get(b.id, 0),
+                 "created_at": b.created_at.isoformat()} for b in rows]
 
 
 @app.get("/batches/{batch_id}/shipments")
@@ -231,3 +240,28 @@ def manual_decide(pack_id: str, body: ManualDecision, actor: str, role: str) -> 
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     return {"ok": True}
+
+
+# ------------------------------------------------------------------------------- export, outbox, stats
+@app.post("/exports")
+def export(actor: str, role: str) -> dict:
+    """Record approved invoices as exported, in the database only. Code only: no agent can call this."""
+    if role not in ROLES:
+        raise HTTPException(400, f"role must be one of {sorted(ROLES)}")
+    result = pipeline.export_approved(actor)
+    log.info("export_done", export_id=result["export_id"], exported=result["exported"], actor=actor, role=role)
+    return result
+
+
+@app.get("/outbox")
+def outbox() -> list[dict]:
+    """Supplier emails the exception agent drafted (nothing is sent). Shown in the browser."""
+    with session_scope() as db:
+        rows = db.scalars(select(EmailOutbox).order_by(EmailOutbox.created_at.desc()).limit(100)).all()
+        return [{"id": r.id, "pack_id": r.pack_id, "to": r.to_address, "subject": r.subject, "body": r.body,
+                 "status": r.status, "approved_by": r.approved_by, "created_at": r.created_at} for r in rows]
+
+
+@app.get("/stats")
+def stats(hours: int = 24 * 30) -> dict:
+    return quality_snapshot(hours=hours)

@@ -15,12 +15,12 @@ import time
 import httpx
 
 API = "http://api:8000"  # the api service's own name on the compose network
-FILES = sorted(p for p in pathlib.Path("demo-data/files").iterdir() if p.name.startswith(("0002")))
+FILES = sorted(p for p in pathlib.Path("demo-data/files").iterdir() if p.name.startswith(("0001")))
 
 
 def main() -> None:
     files = [("files", (p.name, p.read_bytes())) for p in FILES]
-    res = httpx.post(f"{API}/batches", files=files, data={"name": "Demo: PO-40002 and PO-40010"}, timeout=30)
+    res = httpx.post(f"{API}/batches", files=files, data={"name": "PO-40001"}, timeout=30)
     res.raise_for_status()
     body = res.json()
     print(f"batch {body['batch_id']}: {body['accepted']} file(s) queued, {len(body['duplicate_files'])} already seen.")

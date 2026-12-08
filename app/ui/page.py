@@ -62,8 +62,41 @@ PAGE = """<!doctype html>
     </table>
     <p class="muted" id="decide-status"></p>
   </section>
+  <section>
+    <h2>Export approved invoices</h2>
+    <p class="muted">Records every approved invoice as exported in the database (each one only once). Nothing is sent anywhere.</p>
+    <button id="export">Export approved</button>
+    <p class="muted" id="export-status"></p>
+  </section>
+  <section>
+    <h2>Drafted supplier emails</h2>
+    <p class="muted">Written by the exception agent. Nothing is sent.</p>
+    <table id="outbox"><thead><tr><th>Pack</th><th>To</th><th>Subject</th><th>Body</th><th>Status</th></tr></thead><tbody></tbody></table>
+  </section>
 </main>
 <script>
+async function loadOutbox() {
+  const rows = await (await fetch('/outbox')).json();
+  const body = document.querySelector('#outbox tbody');
+  body.innerHTML = '';
+  for (const e of rows) {
+    const tr = document.createElement('tr');
+    const cell = (t) => { const td = document.createElement('td'); td.textContent = t; return td; };
+    tr.append(cell(e.pack_id.slice(0, 8)), cell(e.to), cell(e.subject), cell(e.body), cell(e.status));
+    tr.children[3].style.whiteSpace = 'pre-wrap';
+    body.appendChild(tr);
+  }
+}
+
+document.querySelector('#export').onclick = async () => {
+  const status = document.querySelector('#export-status');
+  const res = await fetch('/exports?actor=recording&role=finance_manager', { method: 'POST' });
+  const body = await res.json().catch(() => ({}));
+  status.textContent = res.ok ? `Exported ${body.exported} invoice(s) (export ${body.export_id}).`
+                              : `${res.status}: ${body.detail || 'refused'}`;
+  loadBatches();
+};
+
 async function loadBatches() {
   const rows = await (await fetch('/batches')).json();
   const body = document.querySelector('#batches tbody');
@@ -134,7 +167,9 @@ document.querySelector('#upload').addEventListener('submit', async (e) => {
 });
 
 loadBatches();
+loadOutbox();
 setInterval(loadBatches, 5000);
+setInterval(loadOutbox, 5000);
 </script>
 </body>
 </html>"""

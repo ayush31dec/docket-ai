@@ -81,3 +81,11 @@ services:
     <<: *app
     command: ["celery", "-A", "app.workers.celery_app", "flower", "--port=5555"]
     ports: ["5557:5555"]
+
+  web:  # the React screen: http://localhost:8081 (forwards /api/* to the api service)
+    build: { context: ., dockerfile: Dockerfile.web }
+    image: docket-ai-web:lab
+    environment:
+      API_URL: http://api:8000
+    ports: ["8081:8080"]
+    depends_on: [api]
