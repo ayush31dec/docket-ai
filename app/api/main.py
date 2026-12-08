@@ -1,4 +1,4 @@
-"""The HTTP API: upload papers, list batches and shipments, approve or reject a shipment.
+"""The HTTP API: upload papers, list batches and shipments, decide what the exception agent proposes.
 
 The approval rule is the real one, settings.manager_approval_threshold_inr (app/config.py,
 Rs 500,000): above that amount only a finance_manager may approve; below it an ap_executive may.
@@ -13,18 +13,23 @@ Run: make up   (then http://localhost:8014, Swagger at /docs)
 """
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
 import redis
-from sqlalchemy import select, text
+from pydantic import BaseModel
+from sqlalchemy import select, text, update
 
 from app.config import settings
-from app.db.models import Batch, PackStatus, ReviewAction, ShipmentPack
+from app.db.models import Batch, PackStatus, PendingAction, ReviewAction, ShipmentPack
 from app.db.session import session_scope
 from app.observability.logging import configure_logging, get_logger
+from app.services import pipeline
 from app.services.pipeline import ingest_file
 from app.ui.page import PAGE
-from app.workers.tasks import enqueue_document
+from app.workers.celery_app import queue_for
+from app.workers.tasks import enqueue_document, resume_pack
 
 configure_logging()
 log = get_logger(__name__)
@@ -113,8 +118,8 @@ def decide_shipment(shipment_id: str, decision: str, actor: str, role: str) -> d
         shipment = db.get(ShipmentPack, shipment_id)
         if shipment is None:
             raise HTTPException(404, "no such shipment")
-        if shipment.status != PackStatus.awaiting_approval:
-            raise HTTPException(409, f"shipment is {shipment.status.value}, not awaiting_approval")
+        if shipment.status not in (PackStatus.awaiting_approval, PackStatus.needs_review):
+            raise HTTPException(409, f"shipment is {shipment.status.value}, not awaiting_approval or needs_review")
         if (decision == "approve" and shipment.payable_amount
                 and shipment.payable_amount > settings.manager_approval_threshold_inr
                 and ROLES[role] < ROLES["finance_manager"]):
@@ -123,6 +128,8 @@ def decide_shipment(shipment_id: str, decision: str, actor: str, role: str) -> d
             raise HTTPException(403, f"{role} may not approve {shipment.payable_amount:,.2f} -- above "
                                      f"{settings.manager_approval_threshold_inr:,.2f}, this needs a finance_manager.")
         shipment.status = PackStatus.approved if decision == "approve" else PackStatus.rejected
+        db.execute(update(PendingAction).where(PendingAction.pack_id == shipment_id, PendingAction.status == "pending")
+                   .values(status="superseded"))  # a whole-pack decision replaces the agent's held actions
         db.add(ReviewAction(pack_id=shipment_id, actor=actor, role=role, action=decision,
                             detail={"payable_amount": str(shipment.payable_amount)}))
         status = shipment.status.value
@@ -135,3 +142,92 @@ def _shipment_json(p: ShipmentPack) -> dict:
     return {"id": p.id, "po_number": p.po_number, "status": p.status.value, "route": p.route,
             "issue_codes": p.issue_codes, "invoice_total": str(p.invoice_total), "payable_amount": str(p.payable_amount),
             "debit_note_amount": debit, "finding": p.finding}
+
+
+# ------------------------------------------------------------------------------- stage 6: the agent's proposals
+def _pack_json(p: ShipmentPack, actions: list[PendingAction], audit: list[ReviewAction]) -> dict:
+    return {**_shipment_json(p), "batch_id": p.batch_id, "supplier_gstin": p.supplier_gstin, "flags": p.flags,
+            "proposal": p.proposal, "match_result": p.match_result,
+            "actions": [{"id": a.id, "tool": a.tool_name, "args": a.args, "description": a.description,
+                         "status": a.status, "requires_role": a.requires_role, "decided_by": a.decided_by}
+                        for a in actions],
+            "audit": [{"actor": a.actor, "role": a.role, "action": a.action, "detail": a.detail,
+                       "at": a.created_at} for a in audit]}
+
+
+@app.get("/packs")
+def list_packs(status: str | None = None, batch_id: str | None = None, limit: int = 200) -> list[dict]:
+    """Shipments, newest first. status may be a comma list, e.g. ?status=awaiting_approval,needs_review."""
+    q = select(ShipmentPack).order_by(ShipmentPack.updated_at.desc()).limit(limit)
+    if status:
+        try:
+            q = q.where(ShipmentPack.status.in_([PackStatus(x) for x in status.split(",")]))
+        except ValueError as exc:
+            raise HTTPException(400, f"unknown status: {exc}") from exc
+    if batch_id:
+        q = q.where(ShipmentPack.batch_id == batch_id)
+    with session_scope() as db:
+        return [_shipment_json(p) for p in db.scalars(q).all()]
+
+
+@app.get("/packs/{pack_id}")
+def pack_detail(pack_id: str) -> dict:
+    """One shipment with the agent's finding and proposal, the actions waiting for a person, and the audit trail."""
+    with session_scope() as db:
+        pack = db.get(ShipmentPack, pack_id)
+        if pack is None:
+            raise HTTPException(404, "no such shipment")
+        actions = db.scalars(select(PendingAction).where(PendingAction.pack_id == pack_id)
+                             .order_by(PendingAction.id)).all()
+        audit = db.scalars(select(ReviewAction).where(ReviewAction.pack_id == pack_id)
+                           .order_by(ReviewAction.created_at)).all()
+        return _pack_json(pack, actions, audit)
+
+
+class Decision(BaseModel):
+    action_id: int
+    type: Literal["approve", "edit", "reject"]
+    args: dict | None = None  # for 'edit': the corrected tool arguments
+    message: str | None = None  # for 'reject': why
+
+
+class DecisionRequest(BaseModel):
+    decisions: list[Decision]
+
+
+@app.post("/packs/{pack_id}/decisions")
+def decide_actions(pack_id: str, body: DecisionRequest, actor: str, role: str) -> dict:
+    """A person approves, edits or rejects the actions the exception agent is holding; the agent then
+    resumes from its saved checkpoint. The role rule is code (record_decisions), not a prompt: amounts
+    above the limit need a finance_manager."""
+    if role not in ROLES:
+        raise HTTPException(400, f"role must be one of {sorted(ROLES)}")
+    try:
+        resume = pipeline.record_decisions(pack_id, [d.model_dump() for d in body.decisions], actor, role)
+    except PermissionError as exc:
+        log.warning("pack_decision_refused", pack_id=pack_id, actor=actor, role=role)
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    resume_pack.apply_async((pack_id, resume), queue=queue_for("agent", "urgent"))
+    log.info("pack_decided", pack_id=pack_id, actor=actor, role=role, decisions=[d.type for d in body.decisions])
+    return {"queued": True}
+
+
+class ManualDecision(BaseModel):
+    decision: Literal["approve", "reject"]
+    comment: str = ""
+
+
+@app.post("/packs/{pack_id}/manual-decision")
+def manual_decide(pack_id: str, body: ManualDecision, actor: str, role: str) -> dict:
+    """For a shipment with no agent proposal (needs_review, waiting_for_invoice): a person decides directly."""
+    if role not in ROLES:
+        raise HTTPException(400, f"role must be one of {sorted(ROLES)}")
+    try:
+        pipeline.manual_decision(pack_id, body.decision, actor, role, body.comment)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True}

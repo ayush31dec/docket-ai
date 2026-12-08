@@ -1,5 +1,4 @@
 # Python libraries, pinned to the versions the full system uses. Each stage adds only what it needs.
-# ENABLE_PGVECTOR=0 until stage 6, so the pgvector package and Postgres extension are not needed yet.
 
 # Reading papers and talking to the model
 langchain==1.4.6
@@ -20,6 +19,11 @@ fastapi==0.156.4
 uvicorn[standard]==0.54.0
 python-multipart==0.0.32
 pydantic-settings==2.16.1
+
+# Exception agent: resumable human approval and similar-case search
+langgraph==1.2.16
+langgraph-checkpoint-postgres==3.2.0
+pgvector==0.5.1
 
 # Queue
 celery[redis]==5.6.3

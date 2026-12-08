@@ -11,6 +11,9 @@ page or one slow paper never holds up the rest of the batch.
                          | when the batch's last paper is done
                          v
                       group_batch (agent.*, one per batch) --> process_pack (agent.*, one per shipment)
+                                                                        | route = investigate
+                                                                        v
+                                      investigate_pack (agent.*) <--> resume_pack (after a person decides)
 
 Every task is safe to run twice: each step claims its file first (one atomic UPDATE), so a redelivered
 or duplicated message does nothing; reap_stale (run by celery beat) gives abandoned work back to the queue.
@@ -161,7 +164,23 @@ def group_batch(self, batch_id: str) -> None:
 def process_pack(self, pack_id: str) -> None:
     """Match one shipment; the supervisor explains it if it is not a clean auto_approve."""
     with _observe("process_pack", pack_id=pack_id):
-        pipeline.process_pack_step(pack_id)
+        route = pipeline.process_pack_step(pack_id)
+        if route == "investigate":
+            investigate_pack.apply_async((pack_id,), queue=queue_for("agent", pipeline.priority_of_pack(pack_id)))
+
+
+@celery_app.task(bind=True, max_retries=4, autoretry_for=RETRYABLE, retry_backoff=True, retry_jitter=True)
+def investigate_pack(self, pack_id: str) -> None:
+    """The exception agent investigates one shipment, then stops at its proposed actions until a person decides."""
+    with _observe("investigate_pack", pack_id=pack_id):
+        pipeline.investigate_step(pack_id)
+
+
+@celery_app.task(bind=True, max_retries=4, autoretry_for=RETRYABLE, retry_backoff=True, retry_jitter=True)
+def resume_pack(self, pack_id: str, resume: dict) -> None:
+    """A person decided: continue the agent from its saved checkpoint (any worker can do this)."""
+    with _observe("resume_pack", pack_id=pack_id):
+        pipeline.resume_step(pack_id, resume)
 
 
 # ------------------------------------------------------------------------------- housekeeping
@@ -178,6 +197,8 @@ def reap_stale() -> dict:
             extract_document.apply_async((document_id,), queue=queue_for("agent", "urgent"))
         for pack_id in found["process"]:
             process_pack.apply_async((pack_id,), queue=queue_for("agent", "urgent"))
+        for pack_id in found["investigate"]:
+            investigate_pack.apply_async((pack_id,), queue=queue_for("agent", "urgent"))
         for batch_id in found["finish"]:
             _queue_group_if_last(batch_id)
         counts = {kind: len(ids) for kind, ids in found.items()}
