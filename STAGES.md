@@ -16,7 +16,7 @@ Prometheus/Grafana, `eval/` and `datagen/` are left out on purpose.
 | 2 | `observability` | `app-layout` | **done** |
 | 3 | `idempotent-reruns` | `main` (after stage 2 merged) | **done** |
 | 4 | `agents` | `main` (after stage 3 merged) | **built, not yet verified** (needs Docker) |
-| 5 | `safety-middleware` | `agents` | todo |
+| 5 | `safety-middleware` | `main` (after stage 4 merged) | **built, verified** (middleware stack + reconciler) |
 | 6 | `human-in-the-loop` | `safety-middleware` | todo |
 | 7 | `exports-and-quality` | `human-in-the-loop` | todo |
 | 8 | `react-and-tests` | `exports-and-quality` | todo |
