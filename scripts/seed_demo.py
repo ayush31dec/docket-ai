@@ -15,7 +15,7 @@ import time
 import httpx
 
 API = "http://api:8000"  # the api service's own name on the compose network
-FILES = sorted(p for p in pathlib.Path("demo-data/files").iterdir() if p.name.startswith(("0002", "0010")))
+FILES = sorted(p for p in pathlib.Path("demo-data/files").iterdir() if p.name.startswith(("0003_lr")))
 
 
 def main() -> None:
